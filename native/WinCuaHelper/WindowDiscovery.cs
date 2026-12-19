@@ -311,59 +311,106 @@ internal static class WindowDiscovery
             resolved = $"shell:AppsFolder\\{resolved}";
         }
 
-        ProcessStartInfo psi;
-        if (resolved.StartsWith("shell:", StringComparison.OrdinalIgnoreCase))
+        int launchedPid = 0;
+        bool launchedViaCreateProcess = false;
+
+        // For direct .exe launches in background mode, use Win32 CreateProcess with SW_SHOWMINNOACTIVE
+        // so the window never flashes on top of the user's active screen at startup.
+        if (background &&
+            !resolved.StartsWith("shell:", StringComparison.OrdinalIgnoreCase) &&
+            resolved.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
+            File.Exists(resolved))
         {
-            psi = new ProcessStartInfo
+            var si = new NativeMethods.STARTUPINFO
             {
-                FileName = "explorer.exe",
-                Arguments = resolved,
-                UseShellExecute = true
+                cb = System.Runtime.InteropServices.Marshal.SizeOf<NativeMethods.STARTUPINFO>(),
+                dwFlags = NativeMethods.STARTF_USESHOWWINDOW,
+                wShowWindow = NativeMethods.SW_SHOWMINNOACTIVE
             };
-        }
-        else
-        {
-            psi = new ProcessStartInfo
+            string workDir = Path.GetDirectoryName(resolved) ?? Environment.CurrentDirectory;
+            if (NativeMethods.CreateProcess(
+                resolved,
+                $"\"{resolved}\"",
+                IntPtr.Zero,
+                IntPtr.Zero,
+                false,
+                0,
+                IntPtr.Zero,
+                workDir,
+                ref si,
+                out var pi))
             {
-                FileName = resolved,
-                UseShellExecute = true
-            };
+                launchedPid = pi.dwProcessId;
+                launchedViaCreateProcess = true;
+                NativeMethods.CloseHandle(pi.hThread);
+                NativeMethods.CloseHandle(pi.hProcess);
+            }
         }
 
-        var launchedProc = Process.Start(psi);
-        int launchedPid = 0;
-        try { launchedPid = launchedProc?.Id ?? 0; } catch { }
+        if (!launchedViaCreateProcess)
+        {
+            ProcessStartInfo psi;
+            if (resolved.StartsWith("shell:", StringComparison.OrdinalIgnoreCase))
+            {
+                psi = new ProcessStartInfo
+                {
+                    FileName = "explorer.exe",
+                    Arguments = resolved,
+                    UseShellExecute = true
+                };
+            }
+            else
+            {
+                psi = new ProcessStartInfo
+                {
+                    FileName = resolved,
+                    UseShellExecute = true,
+                    WindowStyle = background ? ProcessWindowStyle.Minimized : ProcessWindowStyle.Normal
+                };
+            }
+
+            var launchedProc = Process.Start(psi);
+            try { launchedPid = launchedProc?.Id ?? 0; } catch { }
+        }
 
         if (background && prevForeground != IntPtr.Zero && existingHwnds != null)
         {
-            // Fast initial check (~350ms), then continue guarding in the background for up to 5s
-            // so slow-starting .NET / WebView2 / Electron / UWP apps cannot pop over Antigravity
-            // when their main window finally appears.
+            // Continuously guard for 6s in case WPF/WebView2/Electron/UWP ignores SW_SHOWMINNOACTIVE
+            // or grabs focus a second time after its webview finishes initializing.
             var snapshotExisting = existingHwnds;
             IntPtr savedFg = prevForeground;
+            string expectedProcName = Path.GetFileNameWithoutExtension(resolved);
             _ = Task.Run(() =>
             {
-                var demoted = new HashSet<long>();
-                var deadline = DateTime.UtcNow.AddSeconds(5.5);
+                var trackedNewWindows = new HashSet<long>();
+                var deadline = DateTime.UtcNow.AddSeconds(6.0);
                 while (DateTime.UtcNow < deadline)
                 {
-                    Thread.Sleep(70);
+                    Thread.Sleep(45);
+
+                    // Stop guarding immediately if the user physically presses the mouse button
+                    if ((NativeMethods.GetAsyncKeyState(NativeMethods.VK_LBUTTON) & 0x8000) != 0)
+                    {
+                        break;
+                    }
+
                     IntPtr curFg = NativeMethods.GetForegroundWindow();
                     if (curFg == IntPtr.Zero || curFg == savedFg) continue;
                     long id = curFg.ToInt64();
-                    if (snapshotExisting.Contains(id) || demoted.Contains(id)) continue;
+                    if (snapshotExisting.Contains(id)) continue;
 
                     NativeMethods.GetWindowThreadProcessId(curFg, out uint curPid);
                     string procName = SafetyGuard.GetProcessNameSafe((int)curPid);
                     bool matchesLaunched =
+                        trackedNewWindows.Contains(id) ||
                         (launchedPid > 0 && curPid == (uint)launchedPid) ||
-                        procName.Equals(Path.GetFileNameWithoutExtension(resolved), StringComparison.OrdinalIgnoreCase) ||
+                        procName.Equals(expectedProcName, StringComparison.OrdinalIgnoreCase) ||
                         procName.Equals("ApplicationFrameHost", StringComparison.OrdinalIgnoreCase);
 
-                    if (matchesLaunched || demoted.Count == 0)
+                    if (matchesLaunched || trackedNewWindows.Count == 0)
                     {
+                        trackedNewWindows.Add(id);
                         SendWindowToBackground(curFg, savedFg);
-                        demoted.Add(id);
                     }
                 }
             });

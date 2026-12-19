@@ -243,10 +243,12 @@ internal static class Program
                 overlay.ShowActive($"Clicking in {ShortTitle(hwnd)}", hwnd, bg);
 
                 // In background mode, prefer zero-focus UIA patterns first (Invoke / Toggle / Select / Expand)
+                IntPtr fgBeforeClick = bg ? NativeMethods.GetForegroundWindow() : IntPtr.Zero;
                 if (bg && button.Equals("left", StringComparison.OrdinalIgnoreCase) && clickCount == 1)
                 {
                     if (elemIndex.HasValue && uia.TryBackgroundClickElement(windowId, elemIndex.Value, out string uiaMethod))
                     {
+                        GuardBackgroundFocus(hwnd, fgBeforeClick);
                         return new { ok = true, mode = uiaMethod, background = true };
                     }
                 }
@@ -269,6 +271,7 @@ internal static class Program
                         int? hitIdx = uia.FindInteractiveElementAtPoint(windowId, sx, sy);
                         if (hitIdx.HasValue && uia.TryBackgroundClickElement(windowId, hitIdx.Value, out string uiaMethod))
                         {
+                            GuardBackgroundFocus(hwnd, fgBeforeClick);
                             return new { ok = true, screenX = sx, screenY = sy, mode = uiaMethod, background = true };
                         }
                     }
@@ -277,6 +280,7 @@ internal static class Program
                 if (bg)
                 {
                     input.BackgroundClickAt(resolvedWin, sx, sy, button, clickCount);
+                    GuardBackgroundFocus(hwnd, fgBeforeClick);
                     return new { ok = true, screenX = sx, screenY = sy, mode = "postMessage", background = true };
                 }
 
@@ -378,7 +382,9 @@ internal static class Program
                 overlay.ShowActive($"Key '{key}' in {ShortTitle(hwnd)}", hwnd, bg);
                 if (bg)
                 {
+                    IntPtr fgBefore = NativeMethods.GetForegroundWindow();
                     input.BackgroundPressKey(hwnd, key);
+                    GuardBackgroundFocus(hwnd, fgBefore);
                     return new { ok = true, background = true };
                 }
 
@@ -402,7 +408,9 @@ internal static class Program
                 overlay.ShowActive($"Typing in {ShortTitle(hwnd)}", hwnd, bg);
                 if (bg)
                 {
+                    IntPtr fgBefore = NativeMethods.GetForegroundWindow();
                     input.BackgroundTypeText(hwnd, text);
+                    GuardBackgroundFocus(hwnd, fgBefore);
                     return new { ok = true, background = true };
                 }
 
@@ -483,7 +491,9 @@ internal static class Program
 
                 killSwitch.Arm();
                 overlay.ShowActive($"{action} in {ShortTitle(hwnd)}", hwnd, isBackground: true);
+                IntPtr fgBeforeAct = NativeMethods.GetForegroundWindow();
                 uia.PerformSecondaryAction(windowId, elemIndex, action);
+                GuardBackgroundFocus(hwnd, fgBeforeAct);
                 return new { ok = true, background = true };
             }
 
@@ -527,6 +537,16 @@ internal static class Program
                 WriteStderr($"[WinCuaHelper] Control pipe warning: {ex.Message}");
                 try { await Task.Delay(500, ct); } catch { break; }
             }
+        }
+    }
+
+    private static void GuardBackgroundFocus(IntPtr targetWindow, IntPtr prevForeground)
+    {
+        if (prevForeground == IntPtr.Zero || prevForeground == targetWindow) return;
+        IntPtr curFg = NativeMethods.GetForegroundWindow();
+        if (curFg == targetWindow)
+        {
+            WindowDiscovery.SendWindowToBackground(targetWindow, prevForeground);
         }
     }
 
