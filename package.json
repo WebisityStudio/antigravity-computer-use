@@ -1,0 +1,31 @@
+{
+  "name": "antigravity-computer-use",
+  "version": "1.0.0",
+  "description": "Cross-platform (Windows & macOS) native desktop Computer Use plugin and hybrid MCP server for Google Antigravity.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "antigravity-computer-use-mcp": "./server/mcp-server.mjs"
+  },
+  "scripts": {
+    "start": "node ./server/mcp-server.mjs",
+    "test": "node ./tests/verify-hooks-and-diff.mjs"
+  },
+  "keywords": [
+    "antigravity",
+    "mcp",
+    "computer-use",
+    "desktop-automation",
+    "windows",
+    "macos",
+    "ui-automation",
+    "accessibility"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/WebisityStudio/antigravity-computer-use"
+  }
+}

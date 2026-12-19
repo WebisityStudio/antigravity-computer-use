@@ -1,0 +1,25 @@
+{
+  "computer-use-stop": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./hooks/on-stop.mjs",
+        "timeout": 5
+      }
+    ]
+  },
+  "computer-use-safety": {
+    "PreToolUse": [
+      {
+        "matcher": ".*cua_.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/safety-gate.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

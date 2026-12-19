@@ -1,0 +1,77 @@
+name: CI (Windows & macOS)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Build WinCuaHelper (Release)
+        run: dotnet build native/WinCuaHelper/WinCuaHelper.csproj -c Release -warnaserror
+
+      - name: Run cross-platform Node tests
+        run: npm test
+
+      - name: Smoke test WinCuaHelper RPC & safety denies
+        shell: pwsh
+        env:
+          AGY_CUA_OVERLAY: "0"
+        run: |
+          $exe = "native/WinCuaHelper/bin/Release/net8.0-windows/WinCuaHelper.exe"
+          $reqs = @(
+            '{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}',
+            '{"jsonrpc":"2.0","id":2,"method":"launch_app","params":{"app":"cmd.exe"}}',
+            '{"jsonrpc":"2.0","id":3,"method":"press_key","params":{"windowId":1,"key":"Win+r"}}',
+            '{"jsonrpc":"2.0","id":4,"method":"turn_ended","params":{}}'
+          ) -join "`n"
+          $out = $reqs | & $exe
+          $out | ForEach-Object { Write-Host $_ }
+          if (-not ($out -join "`n" -match '"ok":true')) { throw "ping failed" }
+          if (-not ($out -join "`n" -match 'SAFETY_DENY')) { throw "safety deny failed" }
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build MacCuaHelper (Swift Release)
+        working-directory: native/MacCuaHelper
+        run: swift build -c release
+
+      - name: Run cross-platform Node tests
+        run: npm test
+
+      - name: Smoke test MacCuaHelper RPC & safety denies
+        env:
+          AGY_CUA_OVERLAY: "0"
+        run: |
+          BIN="native/MacCuaHelper/.build/release/MacCuaHelper"
+          OUT=$(printf '%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}' \
+            '{"jsonrpc":"2.0","id":2,"method":"launch_app","params":{"app":"Terminal.app"}}' \
+            '{"jsonrpc":"2.0","id":3,"method":"press_key","params":{"windowId":1,"key":"Command+space"}}' \
+            '{"jsonrpc":"2.0","id":4,"method":"turn_ended","params":{}}' \
+            | "$BIN")
+          echo "$OUT"
+          echo "$OUT" | grep -q '"ok":true'
+          echo "$OUT" | grep -q 'SAFETY_DENY'

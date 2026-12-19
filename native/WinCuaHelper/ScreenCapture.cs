@@ -1,0 +1,311 @@
+using System.Collections.Concurrent;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.IO;
+
+namespace WinCuaHelper;
+
+internal sealed class CachedScreenshotMeta
+{
+    public required string Id { get; init; }
+    public required long WindowId { get; init; }
+    public required int OriginX { get; init; }
+    public required int OriginY { get; init; }
+    public required int CaptureWidth { get; init; }
+    public required int CaptureHeight { get; init; }
+    public required int ImageWidth { get; init; }
+    public required int ImageHeight { get; init; }
+    public required DateTime CapturedAtUtc { get; init; }
+}
+
+internal sealed class ScreenCaptureEngine
+{
+    private const int DefaultMaxWidth = 1024;
+    private const int TargetMaxBytes = 42_000;
+    private static readonly ImageCodecInfo? JpegCodec = ImageCodecInfo
+        .GetImageEncoders()
+        .FirstOrDefault(c => string.Equals(c.MimeType, "image/jpeg", StringComparison.OrdinalIgnoreCase));
+
+    private readonly ConcurrentDictionary<string, CachedScreenshotMeta> _cache = new();
+    private readonly ConcurrentDictionary<long, string> _latestByWindow = new();
+    private long _counter;
+
+    public List<ScreenshotDto> CaptureWindowAndPopups(
+        IntPtr targetWindow,
+        int maxWidth = DefaultMaxWidth,
+        string format = "jpeg",
+        int quality = 74)
+    {
+        SafetyGuard.EnsureWindowAllowed(targetWindow);
+
+        var targets = new List<(IntPtr Hwnd, int ZIndex)>();
+        var popups = WindowDiscovery.ListOwnedPopupsAndDialogs(targetWindow);
+
+        targets.Add((targetWindow, 0));
+        for (int i = 0; i < popups.Count && i < 3; i++)
+        {
+            targets.Add((popups[i], popups.Count - i));
+        }
+
+        var results = new List<ScreenshotDto>();
+        foreach (var (hwnd, zIndex) in targets.OrderBy(t => t.ZIndex))
+        {
+            var shot = CaptureSingleWindow(hwnd, targetWindow.ToInt64(), zIndex, maxWidth, format, quality);
+            if (shot != null)
+            {
+                results.Add(shot);
+            }
+        }
+
+        if (results.Count > 0)
+        {
+            _latestByWindow[targetWindow.ToInt64()] = results[0].Id;
+        }
+
+        PruneOldCache();
+        return results;
+    }
+
+    public (int ScreenX, int ScreenY, IntPtr ResolvedWindow) ResolveCoordinates(
+        long windowId,
+        double x,
+        double y,
+        string? screenshotId = null)
+    {
+        CachedScreenshotMeta? meta = null;
+
+        if (!string.IsNullOrWhiteSpace(screenshotId))
+        {
+            if (!_cache.TryGetValue(screenshotId, out meta))
+            {
+                throw new InvalidOperationException($"Unknown or expired screenshotId '{screenshotId}'. Capture a fresh screenshot first.");
+            }
+        }
+        else if (_latestByWindow.TryGetValue(windowId, out string? latestId))
+        {
+            _cache.TryGetValue(latestId, out meta);
+        }
+
+        if (meta != null && meta.ImageWidth > 0 && meta.ImageHeight > 0)
+        {
+            double scaleX = (double)meta.CaptureWidth / meta.ImageWidth;
+            double scaleY = (double)meta.CaptureHeight / meta.ImageHeight;
+            int sx = meta.OriginX + (int)Math.Round(x * scaleX);
+            int sy = meta.OriginY + (int)Math.Round(y * scaleY);
+            return (sx, sy, new IntPtr(meta.WindowId));
+        }
+
+        var rect = NativeMethods.GetAccurateWindowRect(new IntPtr(windowId));
+        return (rect.Left + (int)Math.Round(x), rect.Top + (int)Math.Round(y), new IntPtr(windowId));
+    }
+
+    private ScreenshotDto? CaptureSingleWindow(
+        IntPtr hwnd,
+        long ownerWindowId,
+        int zIndex,
+        int maxWidth,
+        string format,
+        int quality)
+    {
+        if (!NativeMethods.IsWindow(hwnd) || !NativeMethods.IsWindowVisible(hwnd) || NativeMethods.IsIconic(hwnd))
+        {
+            return null;
+        }
+
+        NativeMethods.GetWindowRect(hwnd, out var fullRect);
+        var dwmRect = NativeMethods.GetAccurateWindowRect(hwnd);
+
+        int capW = dwmRect.Width > 0 ? dwmRect.Width : fullRect.Width;
+        int capH = dwmRect.Height > 0 ? dwmRect.Height : fullRect.Height;
+        if (capW <= 0 || capH <= 0) return null;
+
+        using Bitmap? raw = CaptureWithPrintWindow(hwnd, fullRect, dwmRect)
+                            ?? CaptureWithScreenBitBlt(dwmRect);
+        if (raw == null) return null;
+
+        Bitmap finalBmp = raw;
+        bool disposeFinal = false;
+        if (maxWidth > 0 && raw.Width > maxWidth)
+        {
+            double ratio = (double)maxWidth / raw.Width;
+            int newW = maxWidth;
+            int newH = Math.Max(1, (int)Math.Round(raw.Height * ratio));
+            finalBmp = ResizeBitmap(raw, newW, newH);
+            disposeFinal = true;
+        }
+
+        try
+        {
+            var (bytes, mimeType) = EncodeImage(finalBmp, format, quality);
+            string base64 = Convert.ToBase64String(bytes);
+
+            long idNum = Interlocked.Increment(ref _counter);
+            string shotId = $"shot_{ownerWindowId}_{idNum}";
+
+            var meta = new CachedScreenshotMeta
+            {
+                Id = shotId,
+                WindowId = hwnd.ToInt64(),
+                OriginX = dwmRect.Left,
+                OriginY = dwmRect.Top,
+                CaptureWidth = capW,
+                CaptureHeight = capH,
+                ImageWidth = finalBmp.Width,
+                ImageHeight = finalBmp.Height,
+                CapturedAtUtc = DateTime.UtcNow
+            };
+            _cache[shotId] = meta;
+
+            return new ScreenshotDto
+            {
+                Id = shotId,
+                ZIndex = zIndex,
+                OriginX = dwmRect.Left,
+                OriginY = dwmRect.Top,
+                Width = finalBmp.Width,
+                Height = finalBmp.Height,
+                CaptureWidth = capW,
+                CaptureHeight = capH,
+                WindowId = hwnd.ToInt64(),
+                Title = NativeMethods.GetWindowTitle(hwnd),
+                MimeType = mimeType,
+                Base64 = base64
+            };
+        }
+        finally
+        {
+            if (disposeFinal) finalBmp.Dispose();
+        }
+    }
+
+    private static (byte[] Bytes, string MimeType) EncodeImage(Bitmap bmp, string format, int quality)
+    {
+        bool wantPng = format.Equals("png", StringComparison.OrdinalIgnoreCase) || JpegCodec == null;
+        if (wantPng)
+        {
+            using var ms = new MemoryStream();
+            bmp.Save(ms, ImageFormat.Png);
+            return (ms.ToArray(), "image/png");
+        }
+
+        // Adaptive JPEG encoding: fast, crisp, and kept compact so MCP hosts inline it directly
+        int q = Math.Clamp(quality, 35, 92);
+        byte[] encoded = EncodeJpeg(bmp, q);
+        if (encoded.Length > TargetMaxBytes && q > 58)
+        {
+            encoded = EncodeJpeg(bmp, 58);
+        }
+        if (encoded.Length > TargetMaxBytes && q > 44)
+        {
+            encoded = EncodeJpeg(bmp, 44);
+        }
+        return (encoded, "image/jpeg");
+    }
+
+    private static byte[] EncodeJpeg(Bitmap bmp, int quality)
+    {
+        using var ms = new MemoryStream();
+        using var ep = new EncoderParameters(1);
+        ep.Param[0] = new EncoderParameter(Encoder.Quality, (long)quality);
+        bmp.Save(ms, JpegCodec!, ep);
+        return ms.ToArray();
+    }
+
+    private static Bitmap? CaptureWithPrintWindow(IntPtr hwnd, NativeMethods.RECT fullRect, NativeMethods.RECT dwmRect)
+    {
+        if (fullRect.Width <= 0 || fullRect.Height <= 0) return null;
+
+        using var fullBmp = new Bitmap(fullRect.Width, fullRect.Height, PixelFormat.Format32bppArgb);
+        using (Graphics g = Graphics.FromImage(fullBmp))
+        {
+            IntPtr hdc = g.GetHdc();
+            try
+            {
+                bool ok = NativeMethods.PrintWindow(hwnd, hdc, NativeMethods.PW_RENDERFULLCONTENT);
+                if (!ok)
+                {
+                    ok = NativeMethods.PrintWindow(hwnd, hdc, 0);
+                }
+                if (!ok) return null;
+            }
+            finally
+            {
+                g.ReleaseHdc(hdc);
+            }
+        }
+
+        int cropX = Math.Clamp(dwmRect.Left - fullRect.Left, 0, Math.Max(0, fullBmp.Width - 1));
+        int cropY = Math.Clamp(dwmRect.Top - fullRect.Top, 0, Math.Max(0, fullBmp.Height - 1));
+        int cropW = Math.Clamp(dwmRect.Width, 1, fullBmp.Width - cropX);
+        int cropH = Math.Clamp(dwmRect.Height, 1, fullBmp.Height - cropY);
+
+        var cropped = new Bitmap(cropW, cropH, PixelFormat.Format32bppArgb);
+        using (Graphics cg = Graphics.FromImage(cropped))
+        {
+            cg.DrawImage(fullBmp, new Rectangle(0, 0, cropW, cropH), new Rectangle(cropX, cropY, cropW, cropH), GraphicsUnit.Pixel);
+        }
+
+        if (IsUniformBlack(cropped))
+        {
+            cropped.Dispose();
+            return null;
+        }
+
+        return cropped;
+    }
+
+    private static Bitmap? CaptureWithScreenBitBlt(NativeMethods.RECT rect)
+    {
+        if (rect.Width <= 0 || rect.Height <= 0) return null;
+        var bmp = new Bitmap(rect.Width, rect.Height, PixelFormat.Format32bppArgb);
+        using (Graphics g = Graphics.FromImage(bmp))
+        {
+            g.CopyFromScreen(rect.Left, rect.Top, 0, 0, new Size(rect.Width, rect.Height), CopyPixelOperation.SourceCopy);
+        }
+        return bmp;
+    }
+
+    private static bool IsUniformBlack(Bitmap bmp)
+    {
+        int stepX = Math.Max(1, bmp.Width / 12);
+        int stepY = Math.Max(1, bmp.Height / 12);
+        for (int y = stepY / 2; y < bmp.Height; y += stepY)
+        {
+            for (int x = stepX / 2; x < bmp.Width; x += stepX)
+            {
+                Color c = bmp.GetPixel(x, y);
+                if (c.R > 4 || c.G > 4 || c.B > 4)
+                {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static Bitmap ResizeBitmap(Bitmap src, int width, int height)
+    {
+        var dst = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+        using var g = Graphics.FromImage(dst);
+        g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+        g.SmoothingMode = SmoothingMode.HighSpeed;
+        g.PixelOffsetMode = PixelOffsetMode.HighSpeed;
+        g.DrawImage(src, 0, 0, width, height);
+        return dst;
+    }
+
+    private void PruneOldCache()
+    {
+        if (_cache.Count <= 48) return;
+        var expired = _cache
+            .OrderBy(kv => kv.Value.CapturedAtUtc)
+            .Take(_cache.Count - 32)
+            .Select(kv => kv.Key)
+            .ToList();
+        foreach (string key in expired)
+        {
+            _cache.TryRemove(key, out _);
+        }
+    }
+}

@@ -1,0 +1,18 @@
+{
+  "name": "computer-use",
+  "displayName": "Computer Use",
+  "version": "1.0.0",
+  "description": "Control native Windows and macOS desktop apps via UI Automation / Accessibility, per-window screenshots, and native input injection with a persistent JS REPL, discrete MCP tools, safety guardrails, and an Esc kill-switch.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "List my open desktop apps and inspect the active window",
+    "Open Calculator and verify a multi-step calculation",
+    "Open Notes or Notepad and draft a clean checklist"
+  ],
+  "author": {
+    "name": "WebisityStudio",
+    "url": "https://github.com/WebisityStudio"
+  },
+  "repository": "https://github.com/WebisityStudio/antigravity-computer-use",
+  "homepage": "https://github.com/WebisityStudio/antigravity-computer-use"
+}
