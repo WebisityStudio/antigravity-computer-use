@@ -11,7 +11,7 @@
   "computer-use-safety": {
     "PreToolUse": [
       {
-        "matcher": ".*cua_.*",
+        "matcher": "mcp_tool|call_mcp_tool|.*cua_.*",
         "hooks": [
           {
             "type": "command",

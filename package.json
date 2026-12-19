@@ -1,6 +1,6 @@
 {
   "name": "antigravity-computer-use",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Cross-platform (Windows & macOS) native desktop Computer Use plugin and hybrid MCP server for Google Antigravity.",
   "type": "module",
   "license": "MIT",
@@ -12,7 +12,8 @@
   },
   "scripts": {
     "start": "node ./server/mcp-server.mjs",
-    "test": "node ./tests/verify-hooks-and-diff.mjs"
+    "test": "node ./tests/verify-hooks-and-diff.mjs",
+    "test:windows": "node ./tests/windows-regression.mjs"
   },
   "keywords": [
     "antigravity",

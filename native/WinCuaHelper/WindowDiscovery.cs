@@ -247,7 +247,9 @@ internal static class WindowDiscovery
 
         foreach (var (name, target) in GetInstalledAppsCached())
         {
+            if (SafetyGuard.IsAppDisplayNameBlocked(name)) continue;
             if (SafetyGuard.IsProcessBlocked(Path.GetFileNameWithoutExtension(target), name)) continue;
+            if (target.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) && SafetyGuard.IsShortcutTargetBlocked(target, out _)) continue;
             if (appsById.ContainsKey(target) || discoveredNames.Contains(name)) continue;
 
             appsById[target] = new AppDto
@@ -311,13 +313,33 @@ internal static class WindowDiscovery
             resolved = $"shell:AppsFolder\\{resolved}";
         }
 
+        // Item 12: Strictly enforce only .exe, verified .lnk (targeting allowed .exe), or Store apps
+        SafetyGuard.EnsureResolvedLaunchTargetAllowed(resolved);
+
+        bool isStoreLaunch = resolved.StartsWith("shell:AppsFolder\\", StringComparison.OrdinalIgnoreCase);
+        string expectedProcName = isStoreLaunch ? "" : Path.GetFileNameWithoutExtension(resolved);
+
+        // If launching a verified .lnk with no custom arguments, resolve to its .exe so CreateProcess(SW_SHOWMINNOACTIVE) works cleanly
+        if (resolved.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) && File.Exists(resolved))
+        {
+            var (lnkTarget, lnkArgs) = SafetyGuard.ResolveShortcutTarget(resolved);
+            if (!string.IsNullOrWhiteSpace(lnkTarget))
+            {
+                expectedProcName = Path.GetFileNameWithoutExtension(lnkTarget);
+                if (string.IsNullOrWhiteSpace(lnkArgs) && File.Exists(lnkTarget))
+                {
+                    resolved = lnkTarget;
+                }
+            }
+        }
+
         int launchedPid = 0;
         bool launchedViaCreateProcess = false;
 
         // For direct .exe launches in background mode, use Win32 CreateProcess with SW_SHOWMINNOACTIVE
         // so the window never flashes on top of the user's active screen at startup.
         if (background &&
-            !resolved.StartsWith("shell:", StringComparison.OrdinalIgnoreCase) &&
+            !isStoreLaunch &&
             resolved.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
             File.Exists(resolved))
         {
@@ -350,7 +372,7 @@ internal static class WindowDiscovery
         if (!launchedViaCreateProcess)
         {
             ProcessStartInfo psi;
-            if (resolved.StartsWith("shell:", StringComparison.OrdinalIgnoreCase))
+            if (isStoreLaunch)
             {
                 psi = new ProcessStartInfo
                 {
@@ -375,11 +397,19 @@ internal static class WindowDiscovery
 
         if (background && prevForeground != IntPtr.Zero && existingHwnds != null)
         {
-            // Continuously guard for 6s in case WPF/WebView2/Electron/UWP ignores SW_SHOWMINNOACTIVE
-            // or grabs focus a second time after its webview finishes initializing.
+            // Item 7 fix:
+            // - Act ONLY on the launched process, its descendant PIDs, or exact expected process name (never unrelated apps!).
+            // - Dynamically track lastRightfulFg so if the user switches windows during startup, we restore what they were just using!
             var snapshotExisting = existingHwnds;
-            IntPtr savedFg = prevForeground;
-            string expectedProcName = Path.GetFileNameWithoutExtension(resolved);
+            IntPtr lastRightfulFg = prevForeground;
+            int rootPid = isStoreLaunch ? 0 : launchedPid;
+            if (rootPid > 0 && SafetyGuard.GetProcessNameSafe(rootPid).Equals("explorer", StringComparison.OrdinalIgnoreCase))
+            {
+                rootPid = 0; // Never match arbitrary explorer child windows
+            }
+            string expectedProc = expectedProcName;
+            bool storeApp = isStoreLaunch;
+
             _ = Task.Run(() =>
             {
                 var trackedNewWindows = new HashSet<long>();
@@ -395,22 +425,48 @@ internal static class WindowDiscovery
                     }
 
                     IntPtr curFg = NativeMethods.GetForegroundWindow();
-                    if (curFg == IntPtr.Zero || curFg == savedFg) continue;
+                    if (curFg == IntPtr.Zero || curFg == lastRightfulFg) continue;
                     long id = curFg.ToInt64();
-                    if (snapshotExisting.Contains(id)) continue;
+
+                    if (snapshotExisting.Contains(id))
+                    {
+                        // User switched to another pre-existing window; update rightful foreground
+                        lastRightfulFg = curFg;
+                        continue;
+                    }
 
                     NativeMethods.GetWindowThreadProcessId(curFg, out uint curPid);
                     string procName = SafetyGuard.GetProcessNameSafe((int)curPid);
+
+                    bool matchesPid = false;
+                    if (rootPid > 0)
+                    {
+                        if (curPid == (uint)rootPid)
+                        {
+                            matchesPid = true;
+                        }
+                        else
+                        {
+                            var descendants = GetDescendantProcessIds(rootPid);
+                            matchesPid = descendants.Contains((int)curPid);
+                        }
+                    }
+
                     bool matchesLaunched =
                         trackedNewWindows.Contains(id) ||
-                        (launchedPid > 0 && curPid == (uint)launchedPid) ||
-                        procName.Equals(expectedProcName, StringComparison.OrdinalIgnoreCase) ||
-                        procName.Equals("ApplicationFrameHost", StringComparison.OrdinalIgnoreCase);
+                        matchesPid ||
+                        (!string.IsNullOrEmpty(expectedProc) && procName.Equals(expectedProc, StringComparison.OrdinalIgnoreCase)) ||
+                        (storeApp && procName.Equals("ApplicationFrameHost", StringComparison.OrdinalIgnoreCase));
 
-                    if (matchesLaunched || trackedNewWindows.Count == 0)
+                    if (matchesLaunched)
                     {
                         trackedNewWindows.Add(id);
-                        SendWindowToBackground(curFg, savedFg);
+                        SendWindowToBackground(curFg, lastRightfulFg);
+                    }
+                    else
+                    {
+                        // An unrelated app became foreground (likely opened by the user); respect it as rightful foreground!
+                        lastRightfulFg = curFg;
                     }
                 }
             });
@@ -422,12 +478,68 @@ internal static class WindowDiscovery
         }
     }
 
-    public static void EnsureRenderableInBackground(IntPtr hWnd)
+    private static HashSet<int> GetDescendantProcessIds(int rootPid)
+    {
+        var result = new HashSet<int> { rootPid };
+        IntPtr snap = NativeMethods.CreateToolhelp32Snapshot(NativeMethods.TH32CS_SNAPPROCESS, 0);
+        if (snap == IntPtr.Zero || snap == new IntPtr(-1)) return result;
+
+        try
+        {
+            var childrenByParent = new Dictionary<int, List<int>>();
+            var entry = new NativeMethods.PROCESSENTRY32
+            {
+                dwSize = (uint)System.Runtime.InteropServices.Marshal.SizeOf<NativeMethods.PROCESSENTRY32>()
+            };
+            if (NativeMethods.Process32First(snap, ref entry))
+            {
+                do
+                {
+                    int pid = (int)entry.th32ProcessID;
+                    int ppid = (int)entry.th32ParentProcessID;
+                    if (!childrenByParent.TryGetValue(ppid, out var list))
+                    {
+                        list = new List<int>();
+                        childrenByParent[ppid] = list;
+                    }
+                    list.Add(pid);
+                } while (NativeMethods.Process32Next(snap, ref entry));
+            }
+
+            var queue = new Queue<int>();
+            queue.Enqueue(rootPid);
+            while (queue.Count > 0)
+            {
+                int cur = queue.Dequeue();
+                if (childrenByParent.TryGetValue(cur, out var kids))
+                {
+                    foreach (int k in kids)
+                    {
+                        if (result.Add(k)) queue.Enqueue(k);
+                    }
+                }
+            }
+        }
+        catch { }
+        finally
+        {
+            NativeMethods.CloseHandle(snap);
+        }
+
+        return result;
+    }
+
+    public static bool EnsureRenderableInBackground(IntPtr hWnd)
     {
         SafetyGuard.EnsureWindowAllowed(hWnd);
-        if (NativeMethods.IsIconic(hWnd))
+        if (!NativeMethods.IsIconic(hWnd)) return false;
+
+        IntPtr prevFg = NativeMethods.GetForegroundWindow();
+        int disable = 1;
+        int enable = 0;
+        NativeMethods.DwmSetWindowAttribute(hWnd, NativeMethods.DWMWA_TRANSITIONS_FORCEDISABLED, ref disable, sizeof(int));
+        try
         {
-            IntPtr prevFg = NativeMethods.GetForegroundWindow();
             NativeMethods.ShowWindow(hWnd, NativeMethods.SW_SHOWNOACTIVATE);
             NativeMethods.SetWindowPos(
                 hWnd,
@@ -438,7 +550,34 @@ internal static class WindowDiscovery
             {
                 RestoreForegroundQuietly(prevFg);
             }
-            Thread.Sleep(100);
+        }
+        finally
+        {
+            NativeMethods.DwmSetWindowAttribute(hWnd, NativeMethods.DWMWA_TRANSITIONS_FORCEDISABLED, ref enable, sizeof(int));
+        }
+        Thread.Sleep(100);
+        return true;
+    }
+
+    public static void RestoreMinimizedSilently(IntPtr hWnd)
+    {
+        if (hWnd == IntPtr.Zero || !NativeMethods.IsWindow(hWnd) || NativeMethods.IsIconic(hWnd)) return;
+
+        IntPtr prevFg = NativeMethods.GetForegroundWindow();
+        int disable = 1;
+        int enable = 0;
+        NativeMethods.DwmSetWindowAttribute(hWnd, NativeMethods.DWMWA_TRANSITIONS_FORCEDISABLED, ref disable, sizeof(int));
+        try
+        {
+            NativeMethods.ShowWindow(hWnd, NativeMethods.SW_SHOWMINNOACTIVE);
+            if (prevFg != IntPtr.Zero && prevFg != hWnd && NativeMethods.GetForegroundWindow() != prevFg)
+            {
+                RestoreForegroundQuietly(prevFg);
+            }
+        }
+        finally
+        {
+            NativeMethods.DwmSetWindowAttribute(hWnd, NativeMethods.DWMWA_TRANSITIONS_FORCEDISABLED, ref enable, sizeof(int));
         }
     }
 
@@ -563,6 +702,7 @@ internal static class WindowDiscovery
         }
     }
 
+    // Item 6 fix: return whether the target window is ACTUALLY now in the foreground!
     public static bool ActivateWindow(IntPtr hWnd)
     {
         SafetyGuard.EnsureWindowAllowed(hWnd);
@@ -577,7 +717,7 @@ internal static class WindowDiscovery
         }
 
         IntPtr fg = NativeMethods.GetForegroundWindow();
-        if (fg == hWnd) return false;
+        if (fg == hWnd) return true;
 
         uint currentThread = NativeMethods.GetCurrentThreadId();
         uint fgThread = fg != IntPtr.Zero ? NativeMethods.GetWindowThreadProcessId(fg, out _) : 0;
@@ -613,9 +753,15 @@ internal static class WindowDiscovery
             if (NativeMethods.GetForegroundWindow() == hWnd) break;
             Thread.Sleep(15);
         }
-        // Small extra settle when waking Electron/Chromium renderer focus
-        if (wasInactive) Thread.Sleep(45);
-        return wasInactive;
+
+        bool isForeground = NativeMethods.GetForegroundWindow() == hWnd;
+        if (isForeground && wasInactive)
+        {
+            // Small extra settle when waking Electron/Chromium renderer focus
+            Thread.Sleep(45);
+            isForeground = NativeMethods.GetForegroundWindow() == hWnd;
+        }
+        return isForeground;
     }
 
     private static List<(string Name, string Target)> DiscoverInstalledApps()
@@ -651,10 +797,16 @@ internal static class WindowDiscovery
                     {
                         using var sub = key.OpenSubKey(subName);
                         string? path = sub?.GetValue(null)?.ToString()?.Trim('"');
-                        if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
+                        if (!string.IsNullOrWhiteSpace(path) &&
+                            path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
+                            File.Exists(path) &&
+                            !SafetyGuard.IsProcessBlocked(Path.GetFileNameWithoutExtension(path)))
                         {
                             string display = Path.GetFileNameWithoutExtension(subName);
-                            Add(display, path);
+                            if (!SafetyGuard.IsAppDisplayNameBlocked(display))
+                            {
+                                Add(display, path);
+                            }
                         }
                     }
                     catch { }
@@ -684,6 +836,17 @@ internal static class WindowDiscovery
                     {
                         continue;
                     }
+                    // Item 12: Resolve .lnk target and filter out terminals, shells, scripts, and registry tools
+                    if (SafetyGuard.IsShortcutTargetBlocked(lnk, out _))
+                    {
+                        continue;
+                    }
+                    var (resolvedLnkTarget, _) = SafetyGuard.ResolveShortcutTarget(lnk);
+                    if (string.IsNullOrWhiteSpace(resolvedLnkTarget) ||
+                        !resolvedLnkTarget.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
                     Add(name, lnk);
                 }
             }
@@ -709,6 +872,15 @@ internal static class WindowDiscovery
                             string? itemPath = item.Path as string;
                             if (!string.IsNullOrWhiteSpace(itemName) && !string.IsNullOrWhiteSpace(itemPath))
                             {
+                                if (SafetyGuard.IsAppDisplayNameBlocked(itemName) || SafetyGuard.IsStoreAumidBlocked(itemPath))
+                                {
+                                    continue;
+                                }
+                                if (itemPath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
+                                    SafetyGuard.IsProcessBlocked(Path.GetFileNameWithoutExtension(itemPath), itemName))
+                                {
+                                    continue;
+                                }
                                 Add(itemName, itemPath);
                             }
                         }

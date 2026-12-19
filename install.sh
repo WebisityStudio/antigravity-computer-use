@@ -40,6 +40,14 @@ mkdir -p \
   "$PLUGIN_DIR/rules" \
   "$PLUGIN_DIR/skills/computer-use/docs"
 
+# Remove stale files in managed directories so deleted repo files do not linger
+rm -f \
+  "$PLUGIN_DIR/server/"*.mjs \
+  "$PLUGIN_DIR/hooks/"*.mjs \
+  "$PLUGIN_DIR/agents/"*.md \
+  "$PLUGIN_DIR/rules/"*.md \
+  "$PLUGIN_DIR/skills/computer-use/docs/"*.md
+
 cp "$ROOT_DIR/plugin/plugin.json" "$PLUGIN_DIR/"
 cp "$ROOT_DIR/plugin/hooks.json" "$PLUGIN_DIR/"
 cp "$ROOT_DIR/plugin/assets/logo.svg" "$PLUGIN_DIR/assets/"

@@ -8,7 +8,7 @@ Preloaded globals inside `cua_js`:
 - `repl` / `nodeRepl` — `{ write(value), emitImage(base64OrBytes, mimeType?) }`
 - `sleep(ms)` — bounded async wait (max 10s; rarely needed since actions settle automatically)
 
-Top-level `let`/`const`/`var` declarations automatically persist across consecutive `cua_js` calls (or store on `globalThis`).
+Top-level `let`/`const`/`var` (including uninitialized `let a;` and destructuring), `function`, and `class` declarations automatically persist across consecutive `cua_js` calls (or store on `globalThis`).
 
 ```ts
 type Vec2 = [x: number, y: number];
@@ -46,6 +46,7 @@ interface ScreenshotRegion {
   title?: string;
   mimeType: "image/jpeg" | "image/png";
   base64: string;
+  warning?: string;
 }
 
 interface AppHandle {
@@ -82,7 +83,7 @@ interface AppHandle {
   scroll(
     target: number | Vec2,
     direction: "up" | "down" | "left" | "right" | "u" | "d" | "l" | "r",
-    amount?: number | { pixels?: number; pages?: number; screenshotId?: string; foreground?: boolean; restoreFocus?: boolean }
+    amount?: number | { pixels?: number; notches?: number; pages?: number; screenshotId?: string; foreground?: boolean; restoreFocus?: boolean }
   ): Promise<{ ok: true; background?: boolean }>;
 
   typeText(text: string, opts?: { foreground?: boolean; restoreFocus?: boolean }): Promise<{ ok: true; background?: boolean }>;
@@ -127,7 +128,7 @@ Use `+`-separated chords with X11 keysyms or standard aliases:
 | `cua_list_windows` | List open targetable desktop windows |
 | `cua_list_apps` | List running apps + discoverable installed apps |
 | `cua_launch_app` | Launch an app by name, bundle ID, `.lnk`, or path |
-| `cua_activate_window` | Restore and bring a window to foreground |
+| `cua_activate_window` | Prepare a window in background (default), or bring it to foreground when `force: true` |
 | `cua_get_window_state` | Capture screenshot(s) and/or indexed AX tree (with diffing) |
 | `cua_click` | Click `element_index` or `(x, y)` (optional `screenshotId`, `mouse_button`, `click_count`) |
 | `cua_type_text` | Type literal Unicode text at current focus |
@@ -139,4 +140,4 @@ Use `+`-separated chords with X11 keysyms or standard aliases:
 | `cua_perform_action` | Run Accessibility secondary action (`Invoke`, `Expand`, `Toggle`, etc.) |
 | `cua_js` | Execute stateful JavaScript in the persistent `cua` REPL |
 | `cua_reset` | Clear JS REPL bindings and AX diff baselines |
-| `cua_turn_ended` | Hide overlay and clear `Esc` cancellation state |
+| `cua_turn_ended` | Hide overlay and disarm Esc hook (user Esc cancellation resets only on Stop hook) |

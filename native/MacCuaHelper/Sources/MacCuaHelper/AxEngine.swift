@@ -245,8 +245,13 @@ final class AxEngine {
         return CGPoint(x: rect.midX, y: rect.midY)
     }
 
+    private static let editableRoles: Set<String> = ["TextField", "TextArea", "SearchField", "ComboBox"]
+
     func tryBackgroundClickElement(windowId: Int64, elementIndex: Int) throws -> Bool {
         let entry = try getIndexedElement(windowId: windowId, elementIndex: elementIndex)
+        if Self.editableRoles.contains(entry.role) {
+            return false
+        }
         let err = AXUIElementPerformAction(entry.element, kAXPressAction as CFString)
         if err == .success {
             Thread.sleep(forTimeInterval: 0.06)
@@ -255,19 +260,22 @@ final class AxEngine {
         return false
     }
 
+    // Section E / Item 4 fix: ALWAYS check live AX frame before trusting a cached element!
     func findInteractiveElementAtPoint(windowId: Int64, point: CGPoint) -> Int? {
         lock.lock()
-        defer { lock.unlock() }
-        guard let map = elementCache[windowId] else { return nil }
+        let snapshot = elementCache[windowId]
+        lock.unlock()
+        guard let map = snapshot else { return nil }
 
         var bestIdx: Int?
         var bestArea = CGFloat.greatestFiniteMagnitude
         for (idx, entry) in map {
             if idx == 1 || entry.actions.isEmpty { continue }
-            let r = entry.bounds
-            if r.isNull || r.width <= 0 || r.height <= 0 { continue }
-            if r.contains(point) {
-                let area = r.width * r.height
+            if Self.editableRoles.contains(entry.role) { continue }
+            let liveRect = Self.copyFrame(entry.element)
+            if liveRect.isNull || liveRect.width <= 0 || liveRect.height <= 0 { continue }
+            if liveRect.contains(point) {
+                let area = liveRect.width * liveRect.height
                 if area < bestArea {
                     bestArea = area
                     bestIdx = idx

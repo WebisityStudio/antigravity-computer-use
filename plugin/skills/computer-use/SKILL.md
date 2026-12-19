@@ -19,7 +19,7 @@ Use this skill to inspect and operate **native Windows and macOS desktop apps** 
 
 Call `call_mcp_tool` directly with `ServerName: "computer-use_cua"`, `ToolName: "cua_js"`, `Arguments: { "title": "...", "code": "..." }`:
 
-1. **Open (or find) + activate + bind + inspect in ONE call:**
+1. **Open (or find) + bind + inspect in ONE call (runs in background without stealing focus):**
    ```js
    let app = await cua.openApp("Calculator");
    ```

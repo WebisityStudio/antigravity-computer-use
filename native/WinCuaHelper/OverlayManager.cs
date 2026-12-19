@@ -28,6 +28,7 @@ internal sealed class OverlayManager : IDisposable
     private bool _disposed;
 
     public bool IsActive { get; private set; }
+    public event Action? IdleHidden;
 
     public OverlayManager(Dispatcher dispatcher)
     {
@@ -40,13 +41,17 @@ internal sealed class OverlayManager : IDisposable
 
     public void InitializeOnUiThread()
     {
+        _idleTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(15) };
+        _idleTimer.Tick += (_, _) =>
+        {
+            HideInternal();
+            try { IdleHidden?.Invoke(); } catch { }
+        };
+
         if (!_enabled) return;
 
         _pillWindow = CreatePillWindow();
         _highlightWindow = CreateHighlightWindow();
-
-        _idleTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(15) };
-        _idleTimer.Tick += (_, _) => HideInternal();
 
         _flashTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1600) };
         _flashTimer.Tick += (_, _) =>
@@ -59,11 +64,15 @@ internal sealed class OverlayManager : IDisposable
     public void ShowActive(string? detail = null, IntPtr targetWindow = default, bool isBackground = true)
     {
         IsActive = true;
-        if (!_enabled || _disposed) return;
+        if (_disposed) return;
 
         _dispatcher.BeginInvoke(() =>
         {
-            if (_disposed || _pillWindow == null) return;
+            if (_disposed) return;
+            _idleTimer?.Stop();
+            _idleTimer?.Start();
+
+            if (!_enabled || _pillWindow == null) return;
             _flashTimer?.Stop();
 
             if (_statusLabel != null)
@@ -99,9 +108,6 @@ internal sealed class OverlayManager : IDisposable
             // Never draw a target border on top of the user's active window when targeting an occluded background window
             bool targetIsForeground = targetWindow != IntPtr.Zero && NativeMethods.GetForegroundWindow() == targetWindow;
             UpdateTargetHighlight(targetIsForeground ? targetWindow : IntPtr.Zero);
-
-            _idleTimer?.Stop();
-            _idleTimer?.Start();
         });
     }
 
@@ -149,7 +155,7 @@ internal sealed class OverlayManager : IDisposable
     public void Hide()
     {
         IsActive = false;
-        if (!_enabled || _disposed) return;
+        if (_disposed) return;
         _dispatcher.BeginInvoke(HideInternal);
     }
 

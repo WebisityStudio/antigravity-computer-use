@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -92,13 +93,14 @@ final class ScreenCaptureEngine {
         ]
     }
 
+    // Section E / Item 4 fix: require valid cached screenshot, fail on resize, shift origin by live window bounds!
     func resolveCoordinates(windowId: Int64, x: Double, y: Double, screenshotId: String? = nil) throws -> CGPoint {
         lock.lock()
         let meta: CachedScreenshotMeta?
         if let sid = screenshotId, !sid.isEmpty {
             guard let found = cache[sid] else {
                 lock.unlock()
-                throw CuaError("Unknown or expired screenshotId '\(sid)'. Capture a fresh screenshot first.")
+                throw CuaError("STALE_SCREENSHOT: Unknown or expired screenshotId '\(sid)'. Capture a fresh screenshot first.")
             }
             meta = found
         } else if let latestId = latestByWindow[windowId] {
@@ -108,18 +110,24 @@ final class ScreenCaptureEngine {
         }
         lock.unlock()
 
-        if let m = meta, m.imageWidth > 0, m.imageHeight > 0 {
-            // Map screenshot pixel coordinates directly back to logical macOS points (CGEvent space)
-            let scaleX = Double(m.captureWidth) / Double(m.imageWidth)
-            let scaleY = Double(m.captureHeight) / Double(m.imageHeight)
-            return CGPoint(
-                x: Double(m.originX) + x * scaleX,
-                y: Double(m.originY) + y * scaleY
+        guard let m = meta, m.imageWidth > 0, m.imageHeight > 0 else {
+            throw CuaError("STALE_SCREENSHOT: No cached screenshot found for window \(windowId). Capture a fresh screenshot before using coordinate actions.")
+        }
+
+        let liveWin = try WindowDiscovery.getWindow(windowId: m.windowId)
+        if abs(liveWin.bounds.width - m.captureWidth) > 2 || abs(liveWin.bounds.height - m.captureHeight) > 2 {
+            throw CuaError(
+                "STALE_SCREENSHOT: Window \(m.windowId) resized from \(m.captureWidth)x\(m.captureHeight) to \(liveWin.bounds.width)x\(liveWin.bounds.height) since screenshot '\(m.id)'. Capture a fresh screenshot first."
             )
         }
 
-        let win = try WindowDiscovery.getWindow(windowId: windowId)
-        return CGPoint(x: Double(win.bounds.x) + x, y: Double(win.bounds.y) + y)
+        // Shift origin by live window position so moved windows still hit exact targets!
+        let scaleX = Double(m.captureWidth) / Double(m.imageWidth)
+        let scaleY = Double(m.captureHeight) / Double(m.imageHeight)
+        return CGPoint(
+            x: Double(liveWin.bounds.x) + x * scaleX,
+            y: Double(liveWin.bounds.y) + y * scaleY
+        )
     }
 
     private func captureImage(windowId: CGWindowID) -> CGImage? {
@@ -151,11 +159,13 @@ final class ScreenCaptureEngine {
                     return
                 }
                 let filter = SCContentFilter(desktopIndependentWindow: scWin)
+                let scale = await MainActor.run { Self.backingScaleFactor(for: scWin.frame) }
                 let config = SCStreamConfiguration()
                 config.scalesToFit = false
                 config.showsCursor = false
-                config.width = max(1, Int(scWin.frame.width))
-                config.height = max(1, Int(scWin.frame.height))
+                // Section E fix: capture at native Retina backing scale before downscaling to maxWidth
+                config.width = max(1, Int((scWin.frame.width * scale).rounded()))
+                config.height = max(1, Int((scWin.frame.height * scale).rounded()))
                 box.image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
             } catch {
                 box.image = nil
@@ -164,6 +174,17 @@ final class ScreenCaptureEngine {
 
         _ = sem.wait(timeout: .now() + 4.0)
         return box.image
+    }
+
+    @MainActor
+    private static func backingScaleFactor(for quartzFrame: CGRect) -> CGFloat {
+        if let primaryH = NSScreen.screens.first?.frame.height {
+            let center = NSPoint(x: quartzFrame.midX, y: primaryH - quartzFrame.midY)
+            if let scr = NSScreen.screens.first(where: { $0.frame.contains(center) }) {
+                return max(1.0, scr.backingScaleFactor)
+            }
+        }
+        return max(1.0, NSScreen.main?.backingScaleFactor ?? 2.0)
     }
     #endif
 

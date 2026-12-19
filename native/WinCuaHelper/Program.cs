@@ -8,14 +8,32 @@ namespace WinCuaHelper;
 
 internal static class Program
 {
-    private const string ControlPipeName = "antigravity-cua-control";
+    private const string ModalPendingNote =
+        "Action is still pending after 3s — a modal dialog or blocking prompt may have opened. Call get_window_state or list_windows to inspect and interact with it.";
+
+    private static readonly string ControlPipeName = ResolveControlPipeName();
+    private static readonly bool IsCustomControlPipe = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("AGY_CUA_CONTROL_PIPE"));
+    private static readonly string InstanceRegistryPath = Path.Combine(
+        Path.GetTempPath(),
+        "antigravity-cua-instances",
+        $"{Environment.ProcessId}.json");
+
     private static readonly object StdoutLock = new();
-    private static IntPtr _lastUserForeground = IntPtr.Zero;
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
     };
+
+    private static string ResolveControlPipeName()
+    {
+        string? envPipe = Environment.GetEnvironmentVariable("AGY_CUA_CONTROL_PIPE");
+        if (!string.IsNullOrWhiteSpace(envPipe))
+        {
+            return envPipe.Trim();
+        }
+        return $"antigravity-cua-control-{Environment.ProcessId}";
+    }
 
     [STAThread]
     public static int Main(string[] args)
@@ -28,6 +46,9 @@ internal static class Program
 
         Console.InputEncoding = Encoding.UTF8;
         Console.OutputEncoding = Encoding.UTF8;
+
+        RegisterInstanceFile();
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => UnregisterInstanceFile();
 
         var app = new System.Windows.Application
         {
@@ -47,13 +68,19 @@ internal static class Program
             WriteStderr("[WinCuaHelper] User pressed Esc — Computer Use cancelled.");
         };
 
+        // Disarm Esc hook once the idle pill hides so Esc pressed later in another app never cancels future runs
+        overlay.IdleHidden += () =>
+        {
+            killSwitch.Disarm();
+        };
+
         app.Startup += (_, _) =>
         {
             overlay.InitializeOnUiThread();
             killSwitch.InstallOnUiThread();
             WindowDiscovery.PrewarmInstalledAppsCache();
 
-            // Start control named pipe server so Stop hooks can dismiss overlay
+            // Start per-instance control named pipe server so Stop hooks dismiss overlay and clear Esc cleanly
             _ = Task.Run(() => RunControlPipeServer(killSwitch, overlay, cts.Token));
 
             // Start stdin JSON-RPC loop on background MTA thread (keeps UIA off STA!)
@@ -70,6 +97,7 @@ internal static class Program
                 finally
                 {
                     cts.Cancel();
+                    UnregisterInstanceFile();
                     app.Dispatcher.BeginInvoke(() =>
                     {
                         killSwitch.Dispose();
@@ -81,7 +109,42 @@ internal static class Program
         };
 
         app.Run();
+        UnregisterInstanceFile();
         return 0;
+    }
+
+    private static void RegisterInstanceFile()
+    {
+        if (IsCustomControlPipe) return; // Keep custom/test pipes isolated from live registry
+        try
+        {
+            string? dir = Path.GetDirectoryName(InstanceRegistryPath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            string payload = JsonSerializer.Serialize(new
+            {
+                pid = Environment.ProcessId,
+                pipe = ControlPipeName,
+                startedAtUtc = DateTime.UtcNow.ToString("O")
+            });
+            File.WriteAllText(InstanceRegistryPath, payload, new UTF8Encoding(false));
+        }
+        catch (Exception ex)
+        {
+            WriteStderr($"[WinCuaHelper] Could not register instance file: {ex.Message}");
+        }
+    }
+
+    private static void UnregisterInstanceFile()
+    {
+        if (IsCustomControlPipe) return;
+        try
+        {
+            if (File.Exists(InstanceRegistryPath))
+            {
+                File.Delete(InstanceRegistryPath);
+            }
+        }
+        catch { }
     }
 
     private static void RunRpcLoop(
@@ -142,18 +205,21 @@ internal static class Program
         switch (method)
         {
             case "ping":
-                return new { ok = true, pid = Environment.ProcessId, cancelled = killSwitch.IsCancelled };
+                return new
+                {
+                    ok = true,
+                    pid = Environment.ProcessId,
+                    pipe = ControlPipeName,
+                    hookInstalled = killSwitch.HookInstalled,
+                    cancelled = killSwitch.IsCancelled
+                };
 
+            // Item 11 fix: Agent-callable turn_ended hides the overlay and disarms the hook,
+            // but NEVER clears a user-triggered Esc cancellation! Only the out-of-band Stop hook pipe clears Esc.
             case "turn_ended":
                 killSwitch.Disarm();
-                killSwitch.ResetCancellation();
-                _lastUserForeground = IntPtr.Zero;
                 overlay.Hide();
-                return new { ok = true };
-
-            case "reset_cancel":
-                killSwitch.ResetCancellation();
-                return new { ok = true };
+                return new { ok = true, cancelled = killSwitch.IsCancelled };
 
             case "list_windows":
                 return WindowDiscovery.ListWindows();
@@ -187,13 +253,20 @@ internal static class Program
                 killSwitch.Arm();
                 if (!forceForeground)
                 {
-                    // Stay strictly non-disruptive in background mode: only unminimize behind active windows if minimized
                     overlay.ShowActive($"Preparing {ShortTitle(hwnd)} in background", hwnd, isBackground: true);
                     WindowDiscovery.EnsureRenderableInBackground(hwnd);
-                    return new { ok = true, background = true, note = "Kept window in background to avoid stealing focus. Pass force=true only if foreground activation is explicitly required." };
+                    return new
+                    {
+                        ok = true,
+                        background = true,
+                        note = "Kept window in background to avoid stealing focus. Pass force=true only if foreground activation is explicitly required."
+                    };
                 }
                 overlay.ShowActive($"Activating {ShortTitle(hwnd)}", hwnd, isBackground: false);
-                WindowDiscovery.ActivateWindow(hwnd);
+                if (!WindowDiscovery.ActivateWindow(hwnd))
+                {
+                    throw new InvalidOperationException($"ACTIVATION_FAILED: Could not bring window {windowId} to the foreground.");
+                }
                 return new { ok = true, background = false };
             }
 
@@ -213,22 +286,47 @@ internal static class Program
                 killSwitch.Arm();
                 overlay.ShowActive($"Inspecting {ShortTitle(hwnd)}", hwnd, isBackground: true);
 
-                // If minimized, restore behind current windows without stealing focus so PrintWindow/UIA can inspect it
-                WindowDiscovery.EnsureRenderableInBackground(hwnd);
-
-                var winDto = WindowDiscovery.GetWindow(windowId);
-                AccessibilityStateDto? ax = includeText ? uia.CaptureTree(hwnd) : null;
-                List<ScreenshotDto> shots = includeScreenshot
-                    ? capture.CaptureWindowAndPopups(hwnd, maxWidth, format, quality)
-                    : new List<ScreenshotDto>();
-                GuardBackgroundFocus(hwnd, userFg);
-
-                return new WindowStateDto
+                // Medium fix: if window was minimized before inspection, silently re-minimize it afterward!
+                bool wasMinimized = WindowDiscovery.EnsureRenderableInBackground(hwnd);
+                try
                 {
-                    Window = winDto,
-                    Accessibility = ax,
-                    Screenshots = shots
-                };
+                    var winDto = WindowDiscovery.GetWindow(windowId);
+                    if (wasMinimized)
+                    {
+                        winDto = new WindowDto
+                        {
+                            Id = winDto.Id,
+                            App = winDto.App,
+                            ProcessName = winDto.ProcessName,
+                            Pid = winDto.Pid,
+                            Title = winDto.Title,
+                            ClassName = winDto.ClassName,
+                            Bounds = winDto.Bounds,
+                            IsMinimized = true,
+                            IsForeground = winDto.IsForeground,
+                            DpiScale = winDto.DpiScale
+                        };
+                    }
+                    AccessibilityStateDto? ax = includeText ? uia.CaptureTree(hwnd) : null;
+                    List<ScreenshotDto> shots = includeScreenshot
+                        ? capture.CaptureWindowAndPopups(hwnd, maxWidth, format, quality)
+                        : new List<ScreenshotDto>();
+                    GuardBackgroundFocus(hwnd, userFg);
+
+                    return new WindowStateDto
+                    {
+                        Window = winDto,
+                        Accessibility = ax,
+                        Screenshots = shots
+                    };
+                }
+                finally
+                {
+                    if (wasMinimized)
+                    {
+                        WindowDiscovery.RestoreMinimizedSilently(hwnd);
+                    }
+                }
             }
 
             case "click":
@@ -247,16 +345,21 @@ internal static class Program
                 killSwitch.Arm();
                 overlay.ShowActive($"Clicking in {ShortTitle(hwnd)}", hwnd, bg);
 
-                // On native Win32/UWP/WPF apps, UIA Invoke/Toggle/Select runs silently in background.
-                // On Chromium/WebView2/Electron windows, Chromium's InvokePattern calls SetFocus() and steals foreground,
-                // so prefer non-activating PostMessage mouse input instead!
                 bool isChromium = bg && WindowDiscovery.IsChromiumOrWebViewWindow(hwnd);
                 if (bg && !isChromium && button.Equals("left", StringComparison.OrdinalIgnoreCase) && clickCount == 1)
                 {
-                    if (elemIndex.HasValue && uia.TryBackgroundClickElement(windowId, elemIndex.Value, out string uiaMethod))
+                    if (elemIndex.HasValue && uia.TryBackgroundClickElement(windowId, elemIndex.Value, out string uiaMethod, out bool pending, out IntPtr elemHwnd))
                     {
+                        input.SetBackgroundElementTarget(windowId, hwnd, elemHwnd);
                         GuardBackgroundFocus(hwnd, fgBeforeClick);
-                        return new { ok = true, mode = uiaMethod, background = true };
+                        return new
+                        {
+                            ok = true,
+                            mode = uiaMethod,
+                            background = true,
+                            pending = pending ? (bool?)true : null,
+                            note = pending ? ModalPendingNote : null
+                        };
                     }
                 }
 
@@ -264,6 +367,7 @@ internal static class Program
                 IntPtr resolvedWin;
                 if (elemIndex.HasValue)
                 {
+                    uia.RememberClickedElement(windowId, elemIndex.Value);
                     (sx, sy, resolvedWin) = uia.GetElementClickPoint(windowId, elemIndex.Value);
                 }
                 else
@@ -275,16 +379,27 @@ internal static class Program
                     if (bg && !isChromium && button.Equals("left", StringComparison.OrdinalIgnoreCase) && clickCount == 1)
                     {
                         int? hitIdx = uia.FindInteractiveElementAtPoint(windowId, sx, sy);
-                        if (hitIdx.HasValue && uia.TryBackgroundClickElement(windowId, hitIdx.Value, out string uiaMethod))
+                        if (hitIdx.HasValue && uia.TryBackgroundClickElement(windowId, hitIdx.Value, out string uiaMethod, out bool pending, out IntPtr elemHwnd))
                         {
+                            input.SetBackgroundElementTarget(windowId, hwnd, elemHwnd);
                             GuardBackgroundFocus(hwnd, fgBeforeClick);
-                            return new { ok = true, screenX = sx, screenY = sy, mode = uiaMethod, background = true };
+                            return new
+                            {
+                                ok = true,
+                                screenX = sx,
+                                screenY = sy,
+                                mode = uiaMethod,
+                                background = true,
+                                pending = pending ? (bool?)true : null,
+                                note = pending ? ModalPendingNote : null
+                            };
                         }
                     }
                 }
 
                 if (bg)
                 {
+                    uia.RememberClickedElementAtPoint(windowId, resolvedWin, sx, sy);
                     input.BackgroundClickAt(resolvedWin, sx, sy, button, clickCount);
                     GuardBackgroundFocus(hwnd, fgBeforeClick);
                     return new { ok = true, screenX = sx, screenY = sy, mode = "postMessage", background = true };
@@ -347,10 +462,18 @@ internal static class Program
                 killSwitch.Arm();
                 overlay.ShowActive($"Scrolling in {ShortTitle(hwnd)}", hwnd, bg);
 
-                if (bg && !WindowDiscovery.IsChromiumOrWebViewWindow(hwnd) && elemIndex.HasValue && uia.TryBackgroundScrollElement(windowId, elemIndex.Value, scrollX, scrollY))
+                if (bg && !WindowDiscovery.IsChromiumOrWebViewWindow(hwnd) && elemIndex.HasValue &&
+                    uia.TryBackgroundScrollElement(windowId, elemIndex.Value, scrollX, scrollY, out bool pending))
                 {
                     GuardBackgroundFocus(hwnd, fgBefore);
-                    return new { ok = true, mode = "uia:Scroll", background = true };
+                    return new
+                    {
+                        ok = true,
+                        mode = "uia:Scroll",
+                        background = true,
+                        pending = pending ? (bool?)true : null,
+                        note = pending ? ModalPendingNote : null
+                    };
                 }
 
                 int sx, sy;
@@ -420,16 +543,74 @@ internal static class Program
                 if (bg)
                 {
                     IntPtr fgBefore = CaptureUserForeground(hwnd);
+
+                    // Medium fix: snapshot active editable text so we detect no-op PostMessage in WPF/HWND-less controls
+                    bool hasPrintable = text.Any(c => !char.IsControl(c));
+                    System.Windows.Automation.AutomationElement? editEl = null;
+                    string? beforeVal = null;
+                    bool canUseVp = false;
+                    bool isPassword = false;
+                    bool hasSnapshot = hasPrintable && uia.TryReadActiveEditableText(
+                        hwnd,
+                        out editEl,
+                        out beforeVal,
+                        out canUseVp,
+                        out isPassword);
+
                     input.BackgroundTypeText(hwnd, text);
+
+                    string mode = "postMessage";
+                    bool pending = false;
+
+                    if (hasSnapshot && !isPassword && editEl != null && beforeVal != null)
+                    {
+                        Thread.Sleep(30);
+                        if (UiaEngine.TryReadElementText(editEl, out string? afterVal) && afterVal == beforeVal)
+                        {
+                            // Background WM_CHAR had no effect (typical for inactive WPF TextBox): fall back to ValuePattern
+                            bool appended = canUseVp && UiaEngine.TryAppendValueToElement(editEl, text, out pending);
+                            if (appended && !pending)
+                            {
+                                Thread.Sleep(30);
+                                if (UiaEngine.TryReadElementText(editEl, out string? afterVp) && afterVp != beforeVal)
+                                {
+                                    mode = "uia:ValuePattern";
+                                }
+                                else
+                                {
+                                    appended = false;
+                                }
+                            }
+                            else if (appended && pending)
+                            {
+                                mode = "uia:ValuePattern";
+                            }
+
+                            if (!appended)
+                            {
+                                GuardBackgroundFocus(hwnd, fgBefore);
+                                throw new InvalidOperationException(
+                                    "BACKGROUND_TYPING_IGNORED: Background typing did not change the target control's text (common for inactive WPF or custom controls). Use set_value(element_index, text) or retry with foreground=true.");
+                            }
+                        }
+                    }
+
                     GuardBackgroundFocus(hwnd, fgBefore);
-                    return new { ok = true, background = true };
+                    return new
+                    {
+                        ok = true,
+                        background = true,
+                        mode,
+                        pending = pending ? (bool?)true : null,
+                        note = pending ? ModalPendingNote : null
+                    };
                 }
 
                 input.RunWithOptionalFocusRestore(hwnd, restoreFocus, () =>
                 {
                     input.TypeText(hwnd, text);
                 });
-                return new { ok = true, background = false };
+                return new { ok = true, background = false, mode = "sendInput" };
             }
 
             case "paste":
@@ -473,14 +654,20 @@ internal static class Program
                 killSwitch.Arm();
                 overlay.ShowActive($"Setting value in {ShortTitle(hwnd)}", hwnd, bg);
 
-                bool usedPattern = uia.TrySetValue(windowId, elemIndex, value);
+                bool usedPattern = uia.TrySetValue(windowId, elemIndex, value, out bool pending);
                 if (!usedPattern)
                 {
                     var (sx, sy, resolvedWin) = uia.GetElementClickPoint(windowId, elemIndex);
                     if (bg)
                     {
+                        // Medium fix: select and delete existing text before typing so background set_value replaces instead of inserting!
                         input.BackgroundClickAt(resolvedWin, sx, sy, "left", 1);
-                        input.BackgroundTypeText(resolvedWin, value);
+                        input.BackgroundPressKey(resolvedWin, "Control_L+a");
+                        input.BackgroundPressKey(resolvedWin, "BackSpace");
+                        if (!string.IsNullOrEmpty(value))
+                        {
+                            input.BackgroundTypeText(resolvedWin, value);
+                        }
                     }
                     else
                     {
@@ -488,12 +675,23 @@ internal static class Program
                         {
                             input.ClickAt(resolvedWin, sx, sy, "left", 1);
                             input.PressKey(resolvedWin, "Control_L+a");
-                            input.TypeText(resolvedWin, value);
+                            input.PressKey(resolvedWin, "BackSpace");
+                            if (!string.IsNullOrEmpty(value))
+                            {
+                                input.TypeText(resolvedWin, value);
+                            }
                         });
                     }
                 }
                 if (bg) GuardBackgroundFocus(hwnd, fgBefore);
-                return new { ok = true, usedPattern, background = bg };
+                return new
+                {
+                    ok = true,
+                    usedPattern,
+                    background = bg,
+                    pending = pending ? (bool?)true : null,
+                    note = pending ? ModalPendingNote : null
+                };
             }
 
             case "perform_secondary_action":
@@ -503,13 +701,24 @@ internal static class Program
                 IntPtr hwnd = new(windowId);
                 int elemIndex = GetRequiredInt(p, "element_index");
                 string action = GetRequiredString(p, "action");
+                bool isRaise = action.Trim().Equals("raise", StringComparison.OrdinalIgnoreCase);
 
                 killSwitch.Arm();
-                overlay.ShowActive($"{action} in {ShortTitle(hwnd)}", hwnd, isBackground: true);
-                IntPtr fgBeforeAct = CaptureUserForeground(hwnd);
-                uia.PerformSecondaryAction(windowId, elemIndex, action);
-                GuardBackgroundFocus(hwnd, fgBeforeAct);
-                return new { ok = true, background = true };
+                overlay.ShowActive($"{action} in {ShortTitle(hwnd)}", hwnd, isBackground: !isRaise);
+                // Item 7 fix: skip focus guard for Raise (otherwise it immediately undoes Raise!)
+                IntPtr fgBeforeAct = isRaise ? IntPtr.Zero : CaptureUserForeground(hwnd);
+                bool pending = uia.PerformSecondaryAction(windowId, elemIndex, action);
+                if (!isRaise)
+                {
+                    GuardBackgroundFocus(hwnd, fgBeforeAct);
+                }
+                return new
+                {
+                    ok = true,
+                    background = !isRaise,
+                    pending = pending ? (bool?)true : null,
+                    note = pending ? ModalPendingNote : null
+                };
             }
 
             default:
@@ -519,6 +728,9 @@ internal static class Program
 
     private static async Task RunControlPipeServer(EscapeKillSwitch killSwitch, OverlayManager overlay, CancellationToken ct)
     {
+        bool allowTestControl = IsCustomControlPipe &&
+            string.Equals(Environment.GetEnvironmentVariable("AGY_CUA_ALLOW_TEST_CONTROL"), "1", StringComparison.Ordinal);
+
         while (!ct.IsCancellationRequested)
         {
             try
@@ -533,15 +745,31 @@ internal static class Program
                 await server.WaitForConnectionAsync(ct);
                 using var reader = new StreamReader(server, Encoding.UTF8);
                 string? msg = await reader.ReadLineAsync(ct);
-                if (!string.IsNullOrWhiteSpace(msg))
+                if (string.IsNullOrWhiteSpace(msg)) continue;
+
+                try
                 {
-                    if (msg.Contains("turn_ended", StringComparison.OrdinalIgnoreCase))
+                    using var doc = JsonDocument.Parse(msg);
+                    var root = doc.RootElement;
+                    string? action = root.TryGetProperty("action", out var a) && a.ValueKind == JsonValueKind.String ? a.GetString() : null;
+                    string? source = root.TryGetProperty("source", out var s) && s.ValueKind == JsonValueKind.String ? s.GetString() : null;
+
+                    // Item 11 fix: ONLY the Stop hook over this instance's control pipe may reset Esc cancellation!
+                    if (string.Equals(action, "turn_ended", StringComparison.OrdinalIgnoreCase))
                     {
                         killSwitch.Disarm();
-                        killSwitch.ResetCancellation();
+                        if (string.Equals(source, "stop_hook", StringComparison.OrdinalIgnoreCase))
+                        {
+                            killSwitch.ResetCancellation();
+                        }
                         overlay.Hide();
                     }
+                    else if (allowTestControl && string.Equals(action, "test_cancel", StringComparison.OrdinalIgnoreCase))
+                    {
+                        killSwitch.TriggerCancel();
+                    }
                 }
+                catch { }
             }
             catch (OperationCanceledException)
             {
@@ -555,32 +783,29 @@ internal static class Program
         }
     }
 
+    // Item 7 fix: if the user ALREADY has targetWindow in front when the call starts,
+    // return IntPtr.Zero so GuardBackgroundFocus does NOT demote the user's window!
     private static IntPtr CaptureUserForeground(IntPtr targetWindow)
     {
         IntPtr cur = NativeMethods.GetForegroundWindow();
-        if (cur != IntPtr.Zero && cur != targetWindow && NativeMethods.IsWindow(cur))
+        if (cur == IntPtr.Zero || cur == targetWindow || !NativeMethods.IsWindow(cur))
         {
-            _lastUserForeground = cur;
-            return cur;
+            return IntPtr.Zero;
         }
-        if (_lastUserForeground != IntPtr.Zero && _lastUserForeground != targetWindow && NativeMethods.IsWindow(_lastUserForeground))
-        {
-            return _lastUserForeground;
-        }
-        return IntPtr.Zero;
+        return cur;
     }
 
     private static void GuardBackgroundFocus(IntPtr targetWindow, IntPtr prevForeground)
     {
-        IntPtr rightful = (prevForeground != IntPtr.Zero && prevForeground != targetWindow)
-            ? prevForeground
-            : _lastUserForeground;
-        if (rightful == IntPtr.Zero || rightful == targetWindow || !NativeMethods.IsWindow(rightful)) return;
+        if (prevForeground == IntPtr.Zero || prevForeground == targetWindow || !NativeMethods.IsWindow(prevForeground))
+        {
+            return;
+        }
 
         IntPtr curFg = NativeMethods.GetForegroundWindow();
         if (curFg == targetWindow)
         {
-            WindowDiscovery.SendWindowToBackground(targetWindow, rightful);
+            WindowDiscovery.SendWindowToBackground(targetWindow, prevForeground);
         }
     }
 

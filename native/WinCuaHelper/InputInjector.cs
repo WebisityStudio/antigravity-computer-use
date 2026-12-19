@@ -10,8 +10,9 @@ internal sealed class InputInjector
     private readonly EscapeKillSwitch _killSwitch;
     private readonly Dispatcher _uiDispatcher;
     private readonly ConcurrentDictionary<long, IntPtr> _lastBgTarget = new();
+    private readonly ConcurrentDictionary<long, (IntPtr TargetHwnd, IntPtr FocusSnapshot)> _overrideBgTarget = new();
 
-    private static readonly Dictionary<string, (ushort Vk, bool Extended)> KeyMap = new(StringComparer.OrdinalIgnoreCase)
+    private static readonly Dictionary<string, (ushort Vk, bool Extended)> SpecialKeyMap = new(StringComparer.OrdinalIgnoreCase)
     {
         // Modifiers
         ["ctrl"] = (0x11, false), ["control"] = (0x11, false), ["control_l"] = (0xA2, false), ["control_r"] = (0xA3, true),
@@ -69,19 +70,26 @@ internal sealed class InputInjector
         ["kp_subtract"] = (0x6D, false), ["numpad_subtract"] = (0x6D, false),
         ["kp_decimal"] = (0x6E, false), ["numpad_decimal"] = (0x6E, false),
         ["kp_divide"] = (0x6F, true), ["numpad_divide"] = (0x6F, true),
+    };
 
-        // Punctuation (US OEM keysyms)
-        ["semicolon"] = (0xBA, false), [";"] = (0xBA, false), ["colon"] = (0xBA, false),
-        ["equal"] = (0xBB, false), ["="] = (0xBB, false), ["plus"] = (0xBB, false),
-        ["comma"] = (0xBC, false), [","] = (0xBC, false), ["less"] = (0xBC, false),
-        ["minus"] = (0xBD, false), ["-"] = (0xBD, false), ["underscore"] = (0xBD, false),
-        ["period"] = (0xBE, false), ["."] = (0xBE, false), ["greater"] = (0xBE, false),
-        ["slash"] = (0xBF, false), ["/"] = (0xBF, false), ["question"] = (0xBF, false),
-        ["grave"] = (0xC0, false), ["`"] = (0xC0, false), ["asciitilde"] = (0xC0, false),
-        ["bracketleft"] = (0xDB, false), ["["] = (0xDB, false), ["braceleft"] = (0xDB, false),
-        ["backslash"] = (0xDC, false), ["\\"] = (0xDC, false), ["bar"] = (0xDC, false),
-        ["bracketright"] = (0xDD, false), ["]"] = (0xDD, false), ["braceright"] = (0xDD, false),
-        ["apostrophe"] = (0xDE, false), ["'"] = (0xDE, false), ["quotedbl"] = (0xDE, false),
+    // Named X11 punctuation keysyms mapped to exact characters so VkKeyScanEx applies target layout + Shift!
+    private static readonly Dictionary<string, char> NamedCharMap = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["semicolon"] = ';', ["colon"] = ':',
+        ["equal"] = '=', ["plus"] = '+',
+        ["comma"] = ',', ["less"] = '<',
+        ["minus"] = '-', ["underscore"] = '_',
+        ["period"] = '.', ["greater"] = '>',
+        ["slash"] = '/', ["question"] = '?',
+        ["grave"] = '`', ["asciitilde"] = '~',
+        ["bracketleft"] = '[', ["braceleft"] = '{',
+        ["backslash"] = '\\', ["bar"] = '|',
+        ["bracketright"] = ']', ["braceright"] = '}',
+        ["apostrophe"] = '\'', ["quotedbl"] = '"',
+        ["exclam"] = '!', ["at"] = '@', ["numbersign"] = '#',
+        ["dollar"] = '$', ["percent"] = '%', ["asciicircum"] = '^',
+        ["ampersand"] = '&', ["asterisk"] = '*',
+        ["parenleft"] = '(', ["parenright"] = ')',
     };
 
     public InputInjector(EscapeKillSwitch killSwitch, Dispatcher uiDispatcher)
@@ -90,12 +98,36 @@ internal sealed class InputInjector
         _uiDispatcher = uiDispatcher;
     }
 
+    public void ClearBackgroundTarget(long windowId)
+    {
+        _lastBgTarget.TryRemove(windowId, out _);
+        _overrideBgTarget.TryRemove(windowId, out _);
+    }
+
+    public void SetBackgroundElementTarget(long windowId, IntPtr rootWindow, IntPtr elementHwnd)
+    {
+        if (elementHwnd == IntPtr.Zero || !NativeMethods.IsWindow(elementHwnd))
+        {
+            ClearBackgroundTarget(windowId);
+            return;
+        }
+        if (elementHwnd != rootWindow && !NativeMethods.IsChild(rootWindow, elementHwnd))
+        {
+            ClearBackgroundTarget(windowId);
+            return;
+        }
+        IntPtr focusSnap = GetGuiFocusHwnd(rootWindow);
+        _lastBgTarget[windowId] = elementHwnd;
+        _overrideBgTarget[windowId] = (elementHwnd, focusSnap);
+    }
+
     public void BackgroundClickAt(IntPtr targetWindow, int screenX, int screenY, string button = "left", int clickCount = 1)
     {
         _killSwitch.ThrowIfCancelled();
         SafetyGuard.EnsureWindowAllowed(targetWindow);
 
         IntPtr child = DeepestChildAtScreenPoint(targetWindow, screenX, screenY);
+        _overrideBgTarget.TryRemove(targetWindow.ToInt64(), out _);
         _lastBgTarget[targetWindow.ToInt64()] = child;
 
         var pt = new NativeMethods.POINT { X = screenX, Y = screenY };
@@ -103,16 +135,16 @@ internal sealed class InputInjector
         IntPtr lParam = MakeLParam(pt.X, pt.Y);
 
         var (downMsg, upMsg, dblMsg, wParamDown) = ResolveBgMouseButton(button);
-        NativeMethods.PostMessage(child, NativeMethods.WM_MOUSEMOVE, IntPtr.Zero, lParam);
+        PostMessageChecked(child, NativeMethods.WM_MOUSEMOVE, IntPtr.Zero, lParam);
 
         int count = Math.Clamp(clickCount, 1, 3);
         for (int i = 0; i < count; i++)
         {
             _killSwitch.ThrowIfCancelled();
             uint msgDown = (i == 1 && dblMsg != 0) ? dblMsg : downMsg;
-            NativeMethods.PostMessage(child, msgDown, (IntPtr)wParamDown, lParam);
+            PostMessageChecked(child, msgDown, (IntPtr)wParamDown, lParam);
             Thread.Sleep(15);
-            NativeMethods.PostMessage(child, upMsg, IntPtr.Zero, lParam);
+            PostMessageChecked(child, upMsg, IntPtr.Zero, lParam);
             if (i < count - 1) Thread.Sleep(30);
         }
 
@@ -133,26 +165,27 @@ internal sealed class InputInjector
         NativeMethods.ScreenToClient(child, ref p2);
 
         var (downMsg, upMsg, _, wParamDown) = ResolveBgMouseButton(button);
-        NativeMethods.PostMessage(child, NativeMethods.WM_MOUSEMOVE, IntPtr.Zero, MakeLParam(p1.X, p1.Y));
-        NativeMethods.PostMessage(child, downMsg, (IntPtr)wParamDown, MakeLParam(p1.X, p1.Y));
-        Thread.Sleep(25);
-
-        const int steps = 12;
-        for (int i = 1; i <= steps; i++)
+        PostMessageChecked(child, NativeMethods.WM_MOUSEMOVE, IntPtr.Zero, MakeLParam(p1.X, p1.Y));
+        PostMessageChecked(child, downMsg, (IntPtr)wParamDown, MakeLParam(p1.X, p1.Y));
+        try
         {
-            if (_killSwitch.IsCancelled)
+            Thread.Sleep(25);
+            const int steps = 12;
+            for (int i = 1; i <= steps; i++)
             {
-                NativeMethods.PostMessage(child, upMsg, IntPtr.Zero, MakeLParam(p2.X, p2.Y));
                 _killSwitch.ThrowIfCancelled();
+                double t = (double)i / steps;
+                int ix = p1.X + (int)Math.Round((p2.X - p1.X) * t);
+                int iy = p1.Y + (int)Math.Round((p2.Y - p1.Y) * t);
+                PostMessageChecked(child, NativeMethods.WM_MOUSEMOVE, (IntPtr)wParamDown, MakeLParam(ix, iy));
+                Thread.Sleep(10);
             }
-            double t = (double)i / steps;
-            int ix = p1.X + (int)Math.Round((p2.X - p1.X) * t);
-            int iy = p1.Y + (int)Math.Round((p2.Y - p1.Y) * t);
-            NativeMethods.PostMessage(child, NativeMethods.WM_MOUSEMOVE, (IntPtr)wParamDown, MakeLParam(ix, iy));
-            Thread.Sleep(10);
+        }
+        finally
+        {
+            NativeMethods.PostMessage(child, upMsg, IntPtr.Zero, MakeLParam(p2.X, p2.Y));
         }
 
-        NativeMethods.PostMessage(child, upMsg, IntPtr.Zero, MakeLParam(p2.X, p2.Y));
         Thread.Sleep(60);
     }
 
@@ -162,24 +195,36 @@ internal sealed class InputInjector
         SafetyGuard.EnsureWindowAllowed(targetWindow);
 
         IntPtr child = DeepestChildAtScreenPoint(targetWindow, screenX, screenY);
-        // WM_MOUSEWHEEL lParam is in SCREEN coordinates!
         IntPtr lParam = MakeLParam(screenX, screenY);
 
+        // Clamp wheel deltas to signed 16-bit safe chunks so >32767 never overflows
         if (scrollY != 0)
         {
-            int delta = -scrollY;
-            IntPtr wParam = (IntPtr)((delta << 16) & unchecked((int)0xFFFF0000));
-            NativeMethods.PostMessage(child, NativeMethods.WM_MOUSEWHEEL, wParam, lParam);
+            int remaining = -scrollY;
+            while (remaining != 0)
+            {
+                int chunk = Math.Clamp(remaining, -30000, 30000);
+                remaining -= chunk;
+                IntPtr wParam = (IntPtr)(((short)chunk) << 16);
+                PostMessageChecked(child, NativeMethods.WM_MOUSEWHEEL, wParam, lParam);
+            }
         }
         if (scrollX != 0)
         {
-            IntPtr wParam = (IntPtr)((scrollX << 16) & unchecked((int)0xFFFF0000));
-            NativeMethods.PostMessage(child, NativeMethods.WM_MOUSEHWHEEL, wParam, lParam);
+            int remaining = scrollX;
+            while (remaining != 0)
+            {
+                int chunk = Math.Clamp(remaining, -30000, 30000);
+                remaining -= chunk;
+                IntPtr wParam = (IntPtr)(((short)chunk) << 16);
+                PostMessageChecked(child, NativeMethods.WM_MOUSEHWHEEL, wParam, lParam);
+            }
         }
 
         Thread.Sleep(60);
     }
 
+    // Item 1 fix: properly synthesize target-thread modifier state via AttachThreadInput + SetKeyboardState!
     public void BackgroundPressKey(IntPtr targetWindow, string keySpec)
     {
         _killSwitch.ThrowIfCancelled();
@@ -187,30 +232,103 @@ internal sealed class InputInjector
         SafetyGuard.EnsureKeyChordAllowed(keySpec);
 
         IntPtr target = ResolveBackgroundTextTarget(targetWindow);
-        var tokens = keySpec.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        if (tokens.Length == 0) throw new ArgumentException("Empty key specification.");
+        uint targetThread = NativeMethods.GetWindowThreadProcessId(target, out _);
+        IntPtr hkl = NativeMethods.GetKeyboardLayout(targetThread);
 
-        var keys = tokens.Select(ResolveKey).ToList();
-        bool hasAlt = tokens.Any(t => t.Equals("alt", StringComparison.OrdinalIgnoreCase) || t.Equals("alt_l", StringComparison.OrdinalIgnoreCase) || t.Equals("alt_r", StringComparison.OrdinalIgnoreCase));
-        uint downMsg = hasAlt ? NativeMethods.WM_SYSKEYDOWN_MSG : NativeMethods.WM_KEYDOWN_MSG;
-        uint upMsg = hasAlt ? NativeMethods.WM_SYSKEYUP_MSG : NativeMethods.WM_KEYUP_MSG;
-
-        foreach (var k in keys)
+        var (modFlags, mainKey) = ParseKeyChord(keySpec, hkl);
+        if (mainKey.Vk == 0x09) // Tab moves focus within the app
         {
-            uint scan = NativeMethods.MapVirtualKey(k.Vk, NativeMethods.MAPVK_VK_TO_VSC);
-            IntPtr lParamDown = (IntPtr)(1 | ((int)scan << 16) | (k.Extended ? (1 << 24) : 0));
-            NativeMethods.PostMessage(target, downMsg, (IntPtr)k.Vk, lParamDown);
+            _overrideBgTarget.TryRemove(targetWindow.ToInt64(), out _);
         }
-        Thread.Sleep(15);
-        for (int i = keys.Count - 1; i >= 0; i--)
-        {
-            var k = keys[i];
-            uint scan = NativeMethods.MapVirtualKey(k.Vk, NativeMethods.MAPVK_VK_TO_VSC);
-            IntPtr lParamUp = (IntPtr)(1 | ((int)scan << 16) | (k.Extended ? (1 << 24) : 0) | (1 << 30) | unchecked((int)(1u << 31)));
-            NativeMethods.PostMessage(target, upMsg, (IntPtr)k.Vk, lParamUp);
-        }
+        bool hasModifiers = modFlags.Ctrl || modFlags.Shift || modFlags.Alt;
 
-        Thread.Sleep(45);
+        // If chord has modifiers (e.g. Ctrl+A, Ctrl+S, Alt+F4, Shift+Tab, or shifted punctuation like '?'),
+        // we MUST attach to the target thread's keyboard state so the target reads the modifiers cleanly!
+        if (hasModifiers)
+        {
+            uint curThread = NativeMethods.GetCurrentThreadId();
+            bool attached = false;
+            byte[] savedState = new byte[256];
+            bool gotState = false;
+
+            try
+            {
+                if (targetThread != 0 && targetThread != curThread)
+                {
+                    attached = NativeMethods.AttachThreadInput(curThread, targetThread, true);
+                    if (!attached)
+                    {
+                        throw new InvalidOperationException(
+                            $"BACKGROUND_CHORD_UNSUPPORTED: Could not attach to target window thread for key chord '{keySpec}' (target may be elevated or isolated). Retry with foreground=true.");
+                    }
+                }
+
+                gotState = NativeMethods.GetKeyboardState(savedState);
+                byte[] modified = (byte[])savedState.Clone();
+                if (modFlags.Ctrl)
+                {
+                    modified[NativeMethods.VK_CONTROL] = 0x80;
+                    modified[NativeMethods.VK_LCONTROL] = 0x80;
+                }
+                if (modFlags.Shift)
+                {
+                    modified[NativeMethods.VK_SHIFT] = 0x80;
+                    modified[NativeMethods.VK_LSHIFT] = 0x80;
+                }
+                if (modFlags.Alt)
+                {
+                    modified[NativeMethods.VK_MENU] = 0x80;
+                    modified[NativeMethods.VK_LMENU] = 0x80;
+                }
+                NativeMethods.SetKeyboardState(modified);
+
+                PostSingleKey(target, mainKey.Vk, mainKey.Extended, modFlags.Alt, hkl);
+                Thread.Sleep(35);
+            }
+            finally
+            {
+                if (gotState)
+                {
+                    NativeMethods.SetKeyboardState(savedState);
+                }
+                if (attached)
+                {
+                    NativeMethods.AttachThreadInput(curThread, targetThread, false);
+                }
+            }
+        }
+        else
+        {
+            // Standalone non-modifier key (Enter, Tab, Escape, Delete, F5, or unshifted char)
+            if (mainKey.CharForWmChar.HasValue && !char.IsControl(mainKey.CharForWmChar.Value))
+            {
+                PostMessageChecked(target, NativeMethods.WM_CHAR, (IntPtr)mainKey.CharForWmChar.Value, (IntPtr)1);
+                Thread.Sleep(35);
+            }
+            else
+            {
+                PostSingleKey(target, mainKey.Vk, mainKey.Extended, isAlt: false, hkl);
+                Thread.Sleep(35);
+            }
+        }
+    }
+
+    private static void PostSingleKey(IntPtr target, ushort vk, bool extended, bool isAlt, IntPtr hkl)
+    {
+        uint scan = NativeMethods.MapVirtualKeyEx(vk, NativeMethods.MAPVK_VK_TO_VSC, hkl);
+        int extBit = extended ? (1 << 24) : 0;
+        int altBit = isAlt ? (1 << 29) : 0;
+
+        uint downMsg = isAlt ? NativeMethods.WM_SYSKEYDOWN_MSG : NativeMethods.WM_KEYDOWN_MSG;
+        uint upMsg = isAlt ? NativeMethods.WM_SYSKEYUP_MSG : NativeMethods.WM_KEYUP_MSG;
+
+        IntPtr lParamDown = (IntPtr)(1 | ((int)scan << 16) | extBit | altBit);
+        IntPtr lParamUp = (IntPtr)(1 | ((int)scan << 16) | extBit | altBit | (1 << 30) | unchecked((int)(1u << 31)));
+
+        PostMessageChecked(target, downMsg, (IntPtr)vk, lParamDown);
+        Thread.Sleep(30);
+        PostMessageChecked(target, upMsg, (IntPtr)vk, lParamUp);
+        Thread.Sleep(30);
     }
 
     public void BackgroundTypeText(IntPtr targetWindow, string text)
@@ -227,11 +345,11 @@ internal sealed class InputInjector
             if (ch == '\r') continue;
             if (ch == '\n')
             {
-                NativeMethods.PostMessage(target, NativeMethods.WM_KEYDOWN_MSG, (IntPtr)0x0D, (IntPtr)1);
-                NativeMethods.PostMessage(target, NativeMethods.WM_KEYUP_MSG, (IntPtr)0x0D, (IntPtr)unchecked((int)0xC0000001));
+                PostMessageChecked(target, NativeMethods.WM_KEYDOWN_MSG, (IntPtr)0x0D, (IntPtr)1);
+                PostMessageChecked(target, NativeMethods.WM_KEYUP_MSG, (IntPtr)0x0D, (IntPtr)unchecked((int)0xC0000001));
                 continue;
             }
-            NativeMethods.PostMessage(target, NativeMethods.WM_CHAR, (IntPtr)ch, (IntPtr)1);
+            PostMessageChecked(target, NativeMethods.WM_CHAR, (IntPtr)ch, (IntPtr)1);
         }
 
         Thread.Sleep(50);
@@ -242,24 +360,36 @@ internal sealed class InputInjector
         _killSwitch.ThrowIfCancelled();
         SafetyGuard.EnsureWindowAllowed(targetWindow);
 
+        string? previousClipboardText = null;
+        bool hadText = false;
         _uiDispatcher.Invoke(() =>
         {
-            if (format.Equals("html", StringComparison.OrdinalIgnoreCase))
+            try
             {
-                var data = new System.Windows.DataObject();
-                data.SetData(System.Windows.DataFormats.Html, FormatCfHtml(text));
-                data.SetData(System.Windows.DataFormats.UnicodeText, text);
-                System.Windows.Clipboard.SetDataObject(data, true);
+                if (System.Windows.Clipboard.ContainsText())
+                {
+                    previousClipboardText = System.Windows.Clipboard.GetText();
+                    hadText = true;
+                }
             }
-            else
-            {
-                System.Windows.Clipboard.SetText(text);
-            }
+            catch { }
+
+            SetClipboardContent(text, format);
         });
 
-        IntPtr target = ResolveBackgroundTextTarget(targetWindow);
-        NativeMethods.PostMessage(target, NativeMethods.WM_PASTE, IntPtr.Zero, IntPtr.Zero);
-        Thread.Sleep(60);
+        try
+        {
+            IntPtr target = ResolveBackgroundTextTarget(targetWindow);
+            PostMessageChecked(target, NativeMethods.WM_PASTE, IntPtr.Zero, IntPtr.Zero);
+            Thread.Sleep(80);
+        }
+        finally
+        {
+            if (hadText && previousClipboardText != null)
+            {
+                RestoreClipboardTextDelayed(previousClipboardText);
+            }
+        }
     }
 
     public void RunWithOptionalFocusRestore(IntPtr targetWindow, bool restoreFocus, Action action)
@@ -284,11 +414,52 @@ internal sealed class InputInjector
         }
     }
 
+    // Item 2 fix: prefer GetGUIThreadInfo(threadId).hwndFocus (respecting explicit UIA element selection overrides
+    // when Win32 focus hasn't moved since) before falling back to _lastBgTarget!
+    private static IntPtr GetGuiFocusHwnd(IntPtr rootWindow)
+    {
+        uint tid = NativeMethods.GetWindowThreadProcessId(rootWindow, out _);
+        if (tid != 0)
+        {
+            var gti = new NativeMethods.GUITHREADINFO { cbSize = Marshal.SizeOf<NativeMethods.GUITHREADINFO>() };
+            if (NativeMethods.GetGUIThreadInfo(tid, ref gti) && gti.hwndFocus != IntPtr.Zero && NativeMethods.IsWindow(gti.hwndFocus))
+            {
+                if (gti.hwndFocus == rootWindow || NativeMethods.IsChild(rootWindow, gti.hwndFocus))
+                {
+                    return gti.hwndFocus;
+                }
+            }
+        }
+        return IntPtr.Zero;
+    }
+
     private IntPtr ResolveBackgroundTextTarget(IntPtr rootWindow)
     {
-        if (_lastBgTarget.TryGetValue(rootWindow.ToInt64(), out IntPtr cached) &&
+        long winId = rootWindow.ToInt64();
+        IntPtr guiFocus = GetGuiFocusHwnd(rootWindow);
+
+        if (_overrideBgTarget.TryGetValue(winId, out var ov))
+        {
+            if (ov.TargetHwnd != IntPtr.Zero &&
+                NativeMethods.IsWindow(ov.TargetHwnd) &&
+                (ov.TargetHwnd == rootWindow || NativeMethods.IsChild(rootWindow, ov.TargetHwnd)) &&
+                guiFocus == ov.FocusSnapshot)
+            {
+                return ov.TargetHwnd;
+            }
+            // Win32 focus moved away (e.g. user clicked or pressed Tab) — clear stale override
+            _overrideBgTarget.TryRemove(winId, out _);
+        }
+
+        if (guiFocus != IntPtr.Zero)
+        {
+            return guiFocus;
+        }
+
+        if (_lastBgTarget.TryGetValue(winId, out IntPtr cached) &&
             cached != IntPtr.Zero &&
-            NativeMethods.IsWindow(cached))
+            NativeMethods.IsWindow(cached) &&
+            (cached == rootWindow || NativeMethods.IsChild(rootWindow, cached)))
         {
             return cached;
         }
@@ -334,6 +505,16 @@ internal sealed class InputInjector
         return found;
     }
 
+    private static void PostMessageChecked(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
+    {
+        if (!NativeMethods.PostMessage(hWnd, msg, wParam, lParam))
+        {
+            int err = Marshal.GetLastWin32Error();
+            throw new InvalidOperationException(
+                $"POST_MESSAGE_FAILED: PostMessage(0x{msg:X}) failed (Win32 error {err}). The target window may be running elevated (Administrator) or no longer accepting messages.");
+        }
+    }
+
     private static IntPtr MakeLParam(int low, int high) =>
         (IntPtr)(((high & 0xFFFF) << 16) | (low & 0xFFFF));
 
@@ -345,6 +526,8 @@ internal sealed class InputInjector
             "middle" or "m" => (NativeMethods.WM_MBUTTONDOWN, NativeMethods.WM_MBUTTONUP, 0, NativeMethods.MK_MBUTTON),
             _ => throw new ArgumentException($"Unsupported mouse button '{button}'. Use left, right, or middle.")
         };
+
+    // ---- Foreground SendInput Actions (explicit foreground=true escape hatch) ----
 
     public void ClickAt(IntPtr targetWindow, int screenX, int screenY, string button = "left", int clickCount = 1)
     {
@@ -360,8 +543,14 @@ internal sealed class InputInjector
         {
             _killSwitch.ThrowIfCancelled();
             SendMouseFlags(downFlag);
-            Thread.Sleep(14);
-            SendMouseFlags(upFlag);
+            try
+            {
+                Thread.Sleep(14);
+            }
+            finally
+            {
+                SendMouseFlags(upFlag);
+            }
             if (i < count - 1) Thread.Sleep(35);
         }
 
@@ -377,25 +566,27 @@ internal sealed class InputInjector
         MoveMouse(fromX, fromY);
         Thread.Sleep(30);
         SendMouseFlags(downFlag);
-        Thread.Sleep(35);
-
-        const int steps = 14;
-        for (int i = 1; i <= steps; i++)
+        try
         {
-            if (_killSwitch.IsCancelled)
+            Thread.Sleep(35);
+            const int steps = 14;
+            for (int i = 1; i <= steps; i++)
             {
-                SendMouseFlags(upFlag);
                 _killSwitch.ThrowIfCancelled();
+                double t = (double)i / steps;
+                int ix = fromX + (int)Math.Round((toX - fromX) * t);
+                int iy = fromY + (int)Math.Round((toY - fromY) * t);
+                MoveMouse(ix, iy);
+                Thread.Sleep(12);
             }
-            double t = (double)i / steps;
-            int ix = fromX + (int)Math.Round((toX - fromX) * t);
-            int iy = fromY + (int)Math.Round((toY - fromY) * t);
-            MoveMouse(ix, iy);
-            Thread.Sleep(12);
+        }
+        finally
+        {
+            // Always release mouse button even on Esc cancel or error!
+            try { SendMouseFlags(upFlag); } catch { }
         }
 
-        SendMouseFlags(upFlag);
-        Thread.Sleep(120);
+        Thread.Sleep(100);
     }
 
     public void ScrollAt(IntPtr targetWindow, int screenX, int screenY, int scrollX, int scrollY)
@@ -406,50 +597,49 @@ internal sealed class InputInjector
         MoveMouse(screenX, screenY);
         Thread.Sleep(25);
 
-        // Convention matches Codex: positive scrollY scrolls DOWN (negative Windows wheel delta),
-        // negative scrollY scrolls UP (positive Windows wheel delta).
         if (scrollY != 0)
         {
-            int delta = -scrollY;
-            SendMouseWheel(NativeMethods.MOUSEEVENTF_WHEEL, delta);
+            int remaining = -scrollY;
+            while (remaining != 0)
+            {
+                int chunk = Math.Clamp(remaining, -30000, 30000);
+                remaining -= chunk;
+                SendMouseWheel(NativeMethods.MOUSEEVENTF_WHEEL, chunk);
+            }
         }
         if (scrollX != 0)
         {
-            SendMouseWheel(NativeMethods.MOUSEEVENTF_HWHEEL, scrollX);
+            int remaining = scrollX;
+            while (remaining != 0)
+            {
+                int chunk = Math.Clamp(remaining, -30000, 30000);
+                remaining -= chunk;
+                SendMouseWheel(NativeMethods.MOUSEEVENTF_HWHEEL, chunk);
+            }
         }
 
-        Thread.Sleep(120);
+        Thread.Sleep(100);
     }
 
     public void PressKey(IntPtr targetWindow, string keySpec)
     {
         _killSwitch.ThrowIfCancelled();
         SafetyGuard.EnsureKeyChordAllowed(keySpec);
-        WindowDiscovery.ActivateWindow(targetWindow);
+        EnsureForegroundActivated(targetWindow);
 
-        var tokens = keySpec.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        if (tokens.Length == 0)
-        {
-            throw new ArgumentException("Empty key specification.");
-        }
+        uint targetThread = NativeMethods.GetWindowThreadProcessId(targetWindow, out _);
+        IntPtr hkl = NativeMethods.GetKeyboardLayout(targetThread);
+        var (modFlags, mainKey) = ParseKeyChord(keySpec, hkl);
 
         var keys = new List<(ushort Vk, bool Extended)>();
-        foreach (string token in tokens)
-        {
-            keys.Add(ResolveKey(token));
-        }
+        if (modFlags.Ctrl) keys.Add((NativeMethods.VK_LCONTROL, false));
+        if (modFlags.Alt) keys.Add((NativeMethods.VK_LMENU, false));
+        if (modFlags.Shift) keys.Add((NativeMethods.VK_LSHIFT, false));
+        keys.Add((mainKey.Vk, mainKey.Extended));
 
         var inputs = new List<NativeMethods.INPUT>(keys.Count * 2);
-        // Key down in order
-        foreach (var k in keys)
-        {
-            inputs.Add(MakeKeyInput(k.Vk, k.Extended, keyUp: false));
-        }
-        // Key up in reverse order
-        for (int i = keys.Count - 1; i >= 0; i--)
-        {
-            inputs.Add(MakeKeyInput(keys[i].Vk, keys[i].Extended, keyUp: true));
-        }
+        foreach (var k in keys) inputs.Add(MakeKeyInput(k.Vk, k.Extended, keyUp: false, hkl));
+        for (int i = keys.Count - 1; i >= 0; i--) inputs.Add(MakeKeyInput(keys[i].Vk, keys[i].Extended, keyUp: true, hkl));
 
         SendInputs(inputs.ToArray());
         Thread.Sleep(45);
@@ -459,15 +649,22 @@ internal sealed class InputInjector
     {
         _killSwitch.ThrowIfCancelled();
         SafetyGuard.EnsureWindowAllowed(targetWindow);
-        WindowDiscovery.ActivateWindow(targetWindow);
+        EnsureForegroundActivated(targetWindow);
 
         if (string.IsNullOrEmpty(text)) return;
 
-        // Send in fast chunks while keeping Esc kill-switch responsive on long strings
         const int chunkSize = 64;
         for (int offset = 0; offset < text.Length; offset += chunkSize)
         {
             _killSwitch.ThrowIfCancelled();
+
+            // Item 6 fix: verify target is STILL foreground before every chunk!
+            if (NativeMethods.GetForegroundWindow() != targetWindow)
+            {
+                throw new InvalidOperationException(
+                    "ACTIVATION_LOST: Target window lost foreground focus while typing. Aborting remaining text to avoid typing into the wrong window.");
+            }
+
             int len = Math.Min(chunkSize, text.Length - offset);
             var inputs = new List<NativeMethods.INPUT>(len * 2);
             for (int i = 0; i < len; i++)
@@ -476,8 +673,8 @@ internal sealed class InputInjector
                 if (ch == '\r') continue;
                 if (ch == '\n')
                 {
-                    inputs.Add(MakeKeyInput(0x0D, false, false));
-                    inputs.Add(MakeKeyInput(0x0D, false, true));
+                    inputs.Add(MakeKeyInput(0x0D, false, false, IntPtr.Zero));
+                    inputs.Add(MakeKeyInput(0x0D, false, true, IntPtr.Zero));
                     continue;
                 }
                 inputs.Add(MakeUnicodeInput(ch, keyUp: false));
@@ -497,38 +694,86 @@ internal sealed class InputInjector
     {
         _killSwitch.ThrowIfCancelled();
         SafetyGuard.EnsureWindowAllowed(targetWindow);
-        WindowDiscovery.ActivateWindow(targetWindow);
+        EnsureForegroundActivated(targetWindow);
 
+        string? previousClipboardText = null;
+        bool hadText = false;
         _uiDispatcher.Invoke(() =>
         {
-            if (format.Equals("html", StringComparison.OrdinalIgnoreCase))
+            try
             {
-                var data = new System.Windows.DataObject();
-                data.SetData(System.Windows.DataFormats.Html, FormatCfHtml(text));
-                data.SetData(System.Windows.DataFormats.UnicodeText, text);
-                System.Windows.Clipboard.SetDataObject(data, true);
+                if (System.Windows.Clipboard.ContainsText())
+                {
+                    previousClipboardText = System.Windows.Clipboard.GetText();
+                    hadText = true;
+                }
             }
-            else
-            {
-                System.Windows.Clipboard.SetText(text);
-            }
+            catch { }
+
+            SetClipboardContent(text, format);
         });
 
-        Thread.Sleep(40);
-        PressKey(targetWindow, "Control_L+v");
-        Thread.Sleep(120);
+        try
+        {
+            Thread.Sleep(40);
+            PressKey(targetWindow, "Control_L+v");
+            Thread.Sleep(110);
+        }
+        finally
+        {
+            if (hadText && previousClipboardText != null)
+            {
+                RestoreClipboardTextDelayed(previousClipboardText);
+            }
+        }
+    }
+
+    private static void SetClipboardContent(string text, string format)
+    {
+        if (format.Equals("html", StringComparison.OrdinalIgnoreCase))
+        {
+            var data = new System.Windows.DataObject();
+            data.SetData(System.Windows.DataFormats.Html, FormatCfHtml(text));
+            data.SetData(System.Windows.DataFormats.UnicodeText, text);
+            System.Windows.Clipboard.SetDataObject(data, true);
+        }
+        else
+        {
+            System.Windows.Clipboard.SetText(text);
+        }
+    }
+
+    private void RestoreClipboardTextDelayed(string previousText)
+    {
+        Thread.Sleep(80);
+        try
+        {
+            _uiDispatcher.Invoke(() =>
+            {
+                try { System.Windows.Clipboard.SetText(previousText); } catch { }
+            });
+        }
+        catch { }
+    }
+
+    private static void EnsureForegroundActivated(IntPtr targetWindow)
+    {
+        if (!WindowDiscovery.ActivateWindow(targetWindow))
+        {
+            throw new InvalidOperationException(
+                $"ACTIVATION_FAILED: Could not bring target window {targetWindow.ToInt64()} to the foreground. Aborting foreground input to prevent typing into the wrong window.");
+        }
     }
 
     private void EnsurePointTargetsWindow(IntPtr targetWindow, int screenX, int screenY)
     {
         SafetyGuard.EnsureWindowAllowed(targetWindow);
-        WindowDiscovery.ActivateWindow(targetWindow);
+        EnsureForegroundActivated(targetWindow);
 
         if (!IsPointOnTargetProcess(targetWindow, screenX, screenY))
         {
-            // One retry after foreground activation settles
             Thread.Sleep(120);
-            WindowDiscovery.ActivateWindow(targetWindow);
+            EnsureForegroundActivated(targetWindow);
             if (!IsPointOnTargetProcess(targetWindow, screenX, screenY))
             {
                 IntPtr hit = NativeMethods.WindowFromPoint(new NativeMethods.POINT { X = screenX, Y = screenY });
@@ -537,7 +782,7 @@ internal sealed class InputInjector
                 NativeMethods.GetWindowThreadProcessId(root, out uint hitPid);
                 string hitProc = SafetyGuard.GetProcessNameSafe((int)hitPid);
                 throw new InvalidOperationException(
-                    $"Point ({screenX}, {screenY}) is occluded by non-target window '{hitTitle}' ({hitProc}). Activate the target window and refresh state before retrying.");
+                    $"Point ({screenX}, {screenY}) is occluded by non-target window '{hitTitle}' ({hitProc}).");
             }
         }
     }
@@ -555,7 +800,6 @@ internal sealed class InputInjector
 
         if (hitPid == targetPid) return true;
 
-        // UWP / ApplicationFrameHost wraps child content in another PID; check owner chain too
         IntPtr rootOwner = NativeMethods.GetAncestor(hit, NativeMethods.GA_ROOTOWNER);
         return rootOwner == targetWindow;
     }
@@ -625,33 +869,85 @@ internal sealed class InputInjector
         SendInputs([input]);
     }
 
-    private static (ushort Vk, bool Extended) ResolveKey(string token)
+    private readonly record struct ModifierFlags(bool Ctrl, bool Shift, bool Alt);
+    private readonly record struct ResolvedMainKey(ushort Vk, bool Extended, char? CharForWmChar);
+
+    private static (ModifierFlags Mods, ResolvedMainKey MainKey) ParseKeyChord(string keySpec, IntPtr hkl)
     {
-        if (KeyMap.TryGetValue(token, out var mapped))
-        {
-            return mapped;
-        }
+        var tokens = keySpec.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (tokens.Length == 0) throw new ArgumentException("Empty key specification.");
 
-        if (token.Length == 1)
-        {
-            char c = token[0];
-            if (c >= 'a' && c <= 'z') return ((ushort)(c - 'a' + 0x41), false);
-            if (c >= 'A' && c <= 'Z') return ((ushort)c, false);
-            if (c >= '0' && c <= '9') return ((ushort)c, false);
+        bool ctrl = false, shift = false, alt = false;
+        ResolvedMainKey? main = null;
 
-            short vkScan = NativeMethods.VkKeyScanEx(c, NativeMethods.GetKeyboardLayout(0));
-            if (vkScan != -1)
+        foreach (string token in tokens)
+        {
+            string lower = token.ToLowerInvariant();
+            if (lower is "ctrl" or "control" or "control_l" or "control_r")
             {
-                return ((ushort)(vkScan & 0xFF), false);
+                ctrl = true;
+                continue;
             }
+            if (lower is "shift" or "shift_l" or "shift_r")
+            {
+                shift = true;
+                continue;
+            }
+            if (lower is "alt" or "alt_l" or "alt_r")
+            {
+                alt = true;
+                continue;
+            }
+
+            if (SpecialKeyMap.TryGetValue(token, out var special))
+            {
+                main = new ResolvedMainKey(special.Vk, special.Extended, null);
+                continue;
+            }
+
+            // Layout-aware punctuation & character resolution via VkKeyScanEx
+            char? ch = null;
+            if (NamedCharMap.TryGetValue(token, out char mappedChar))
+            {
+                ch = mappedChar;
+            }
+            else if (token.Length == 1)
+            {
+                ch = token[0];
+            }
+
+            if (ch.HasValue)
+            {
+                short vkScan = NativeMethods.VkKeyScanEx(ch.Value, hkl != IntPtr.Zero ? hkl : NativeMethods.GetKeyboardLayout(0));
+                if (vkScan == -1)
+                {
+                    throw new ArgumentException($"Character '{ch.Value}' cannot be mapped on the target keyboard layout. Use type_text for arbitrary Unicode characters.");
+                }
+                ushort vk = (ushort)(vkScan & 0xFF);
+                int shiftState = (vkScan >> 8) & 0xFF;
+                if ((shiftState & 1) != 0) shift = true;
+                if ((shiftState & 2) != 0) ctrl = true;
+                if ((shiftState & 4) != 0) alt = true;
+                main = new ResolvedMainKey(vk, false, ch.Value);
+                continue;
+            }
+
+            throw new ArgumentException($"Unknown key name '{token}'. Use X11 keysym or standard key names (e.g. Return, Tab, Control_L+s, KP_0).");
         }
 
-        throw new ArgumentException($"Unknown key name '{token}'. Use X11 keysym or standard key names (e.g. Return, Tab, Control_L+s, KP_0).");
+        if (main == null)
+        {
+            throw new ArgumentException($"Key chord '{keySpec}' must include a non-modifier key.");
+        }
+
+        return (new ModifierFlags(ctrl, shift, alt), main.Value);
     }
 
-    private static NativeMethods.INPUT MakeKeyInput(ushort vk, bool extended, bool keyUp)
+    private static NativeMethods.INPUT MakeKeyInput(ushort vk, bool extended, bool keyUp, IntPtr hkl)
     {
-        ushort scan = (ushort)NativeMethods.MapVirtualKey(vk, NativeMethods.MAPVK_VK_TO_VSC);
+        ushort scan = (ushort)(hkl != IntPtr.Zero
+            ? NativeMethods.MapVirtualKeyEx(vk, NativeMethods.MAPVK_VK_TO_VSC, hkl)
+            : NativeMethods.MapVirtualKey(vk, NativeMethods.MAPVK_VK_TO_VSC));
         uint flags = 0;
         if (extended) flags |= NativeMethods.KEYEVENTF_EXTENDEDKEY;
         if (keyUp) flags |= NativeMethods.KEYEVENTF_KEYUP;
@@ -694,10 +990,11 @@ internal sealed class InputInjector
     {
         if (inputs.Length == 0) return;
         uint sent = NativeMethods.SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeMethods.INPUT>());
-        if (sent == 0)
+        if (sent != inputs.Length)
         {
             int err = Marshal.GetLastWin32Error();
-            throw new InvalidOperationException($"SendInput failed (Win32 error {err}). The target window may be running elevated (Administrator) while Antigravity is non-elevated.");
+            throw new InvalidOperationException(
+                $"SendInput failed (sent {sent}/{inputs.Length}, Win32 error {err}). The target window may be running elevated (Administrator) while Antigravity is non-elevated.");
         }
     }
 

@@ -58,6 +58,13 @@ export class HelperClient {
 
     this.proc = child;
 
+    // Small fix: attach an error handler to child.stdin so writing to a dying helper never crashes the MCP server
+    child.stdin.on("error", (err) => {
+      if (err && err.code !== "EPIPE" && err.code !== "ERR_STREAM_DESTROYED") {
+        process.stderr.write(`[helper-client] stdin error: ${err.message}\n`);
+      }
+    });
+
     child.stderr.on("data", (chunk) => {
       process.stderr.write(chunk);
     });
@@ -70,14 +77,14 @@ export class HelperClient {
       let msg;
       try {
         msg = JSON.parse(line);
-      } catch (err) {
+      } catch {
         process.stderr.write(`[helper-client] Bad JSON from helper: ${line.slice(0, 200)}\n`);
         return;
       }
       if (msg.id != null && this.pending.has(msg.id)) {
         const entry = this.pending.get(msg.id);
         this.pending.delete(msg.id);
-        clearTimeout(entry.timer);
+        entry.cleanup();
         if (msg.error) {
           entry.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
         } else {
@@ -87,65 +94,152 @@ export class HelperClient {
     });
 
     child.on("exit", (code, signal) => {
-      this.proc = null;
-      this.rl = null;
+      if (this.proc === child) {
+        this.proc = null;
+        this.rl = null;
+      }
       const reason = this.closing
         ? "Helper process closed."
-        : `WinCuaHelper exited unexpectedly (code=${code}, signal=${signal}).`;
-      for (const [, entry] of this.pending) {
-        clearTimeout(entry.timer);
-        entry.reject(new Error(reason));
+        : `Computer Use helper exited unexpectedly (code=${code}, signal=${signal}).`;
+      for (const [id, entry] of this.pending) {
+        if (entry.child === child) {
+          this.pending.delete(id);
+          entry.cleanup();
+          entry.reject(new Error(reason));
+        }
       }
-      this.pending.clear();
     });
 
     child.on("error", (err) => {
-      for (const [, entry] of this.pending) {
-        clearTimeout(entry.timer);
-        entry.reject(err);
+      if (this.proc === child) {
+        this.proc = null;
+        this.rl = null;
       }
-      this.pending.clear();
+      for (const [id, entry] of this.pending) {
+        if (entry.child === child) {
+          this.pending.delete(id);
+          entry.cleanup();
+          entry.reject(err);
+        }
+      }
     });
   }
 
-  request(method, params = {}, timeoutMs = 20000) {
+  // Item 13 fix: forcefully kill a wedged helper after an RPC timeout so it doesn't hang or linger
+  _restartWedgedHelper(wedgedChild) {
+    if (this.proc === wedgedChild) {
+      this.proc = null;
+      this.rl = null;
+    }
+    try {
+      wedgedChild.stdin?.end();
+    } catch {}
+    try {
+      wedgedChild.kill(process.platform === "win32" ? undefined : "SIGKILL");
+    } catch {}
+  }
+
+  request(method, params = {}, timeoutMsOrOpts = 20000) {
+    const opts =
+      typeof timeoutMsOrOpts === "number"
+        ? { timeoutMs: timeoutMsOrOpts, signal: null }
+        : { timeoutMs: timeoutMsOrOpts?.timeoutMs ?? 20000, signal: timeoutMsOrOpts?.signal ?? null };
+
+    const { timeoutMs, signal } = opts;
+
+    // Item 10 fix: check AbortSignal before dispatching any helper call
+    if (signal?.aborted) {
+      return Promise.reject(new Error("REQUEST_CANCELLED: Operation was cancelled."));
+    }
+
     this._ensureStarted();
+    const child = this.proc;
     const id = this.nextId++;
     const payload = JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n";
 
     return new Promise((resolve, reject) => {
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        this.pending.delete(id);
+        cleanup();
+        reject(new Error("REQUEST_CANCELLED: Operation was cancelled."));
+      };
+
       const timer = setTimeout(() => {
-        if (this.pending.has(id)) {
-          this.pending.delete(id);
-          reject(new Error(`WinCuaHelper RPC '${method}' timed out after ${timeoutMs}ms.`));
-        }
+        if (settled) return;
+        settled = true;
+        this.pending.delete(id);
+        cleanup();
+        // Item 13 fix: restart wedged helper on timeout
+        this._restartWedgedHelper(child);
+        reject(new Error(`Computer Use helper RPC '${method}' timed out after ${timeoutMs}ms (helper restarted).`));
       }, timeoutMs);
 
-      this.pending.set(id, { resolve, reject, timer });
+      const cleanup = () => {
+        clearTimeout(timer);
+        if (signal) {
+          signal.removeEventListener("abort", onAbort);
+        }
+      };
+
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      this.pending.set(id, {
+        child,
+        cleanup,
+        resolve: (val) => {
+          if (settled) return;
+          settled = true;
+          resolve(val);
+        },
+        reject: (err) => {
+          if (settled) return;
+          settled = true;
+          reject(err);
+        },
+      });
 
       try {
-        this.proc.stdin.write(payload, "utf8");
+        if (!child || !child.stdin || child.stdin.destroyed) {
+          throw new Error("Helper stdin is not writable.");
+        }
+        child.stdin.write(payload, "utf8", (err) => {
+          if (err && !settled) {
+            settled = true;
+            this.pending.delete(id);
+            cleanup();
+            reject(err);
+          }
+        });
       } catch (err) {
-        this.pending.delete(id);
-        clearTimeout(timer);
-        reject(err);
+        if (!settled) {
+          settled = true;
+          this.pending.delete(id);
+          cleanup();
+          reject(err);
+        }
       }
     });
   }
 
   async close() {
     this.closing = true;
-    if (this.proc) {
+    const child = this.proc;
+    if (child) {
       try {
-        await this.request("turn_ended", {}, 1000).catch(() => {});
+        await this.request("turn_ended", {}, 800).catch(() => {});
       } catch {}
       try {
-        this.proc.stdin.end();
+        child.stdin?.end();
       } catch {}
       setTimeout(() => {
-        if (this.proc && !this.proc.killed) {
+        if (!child.killed && child.exitCode === null) {
           try {
-            this.proc.kill();
+            child.kill(process.platform === "win32" ? undefined : "SIGKILL");
           } catch {}
         }
       }, 300).unref();

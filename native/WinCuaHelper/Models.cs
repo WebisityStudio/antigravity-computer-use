@@ -46,6 +46,7 @@ public sealed class ScreenshotDto
     [JsonPropertyName("title")] public string? Title { get; set; }
     [JsonPropertyName("mimeType")] public string MimeType { get; set; } = "image/png";
     [JsonPropertyName("base64")] public string Base64 { get; set; } = string.Empty;
+    [JsonPropertyName("warning")] public string? Warning { get; set; }
 }
 
 public sealed class AccessibilityStateDto

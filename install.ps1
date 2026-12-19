@@ -49,6 +49,17 @@ foreach ($sub in @("bin", "server", "hooks", "assets", "agents", "rules", "skill
   New-Item -ItemType Directory -Force -Path (Join-Path $PluginDir $sub) | Out-Null
 }
 
+# Remove stale files in managed directories so deleted repo files do not linger
+foreach ($cleanSpec in @(
+  @("server", "*.mjs"),
+  @("hooks", "*.mjs"),
+  @("agents", "*.md"),
+  @("rules", "*.md"),
+  @("skills\computer-use\docs", "*.md")
+)) {
+  Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $PluginDir (Join-Path $cleanSpec[0] $cleanSpec[1]))
+}
+
 # Copy plugin templates
 Copy-Item -Force (Join-Path $root "plugin\plugin.json") $PluginDir
 Copy-Item -Force (Join-Path $root "plugin\hooks.json") $PluginDir
@@ -83,7 +94,9 @@ $mcpConfig = [ordered]@{
   }
 } | ConvertTo-Json -Depth 5
 
-Set-Content -Path (Join-Path $PluginDir "mcp_config.json") -Value $mcpConfig -Encoding UTF8
+# Write UTF-8 without BOM (PowerShell 5.1 Set-Content -Encoding UTF8 writes a BOM)
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[System.IO.File]::WriteAllText((Join-Path $PluginDir "mcp_config.json"), ($mcpConfig + "`n"), $utf8NoBom)
 
 Write-Host ""
 Write-Host "Installed successfully!" -ForegroundColor Green

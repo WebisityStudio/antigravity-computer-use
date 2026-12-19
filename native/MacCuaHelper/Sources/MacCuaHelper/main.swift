@@ -5,8 +5,9 @@ import Darwin
 import Foundation
 
 final class MacCuaHost {
-    private static let socketPath = "/tmp/antigravity-cua-control.sock"
+    private static let instanceDir = "/tmp/antigravity-cua-instances"
 
+    private let socketPath: String
     private let stdoutLock = NSLock()
     private let killSwitch = EscapeKillSwitch()
     private let overlay = OverlayManager()
@@ -16,11 +17,23 @@ final class MacCuaHost {
     private var controlSocketFd: Int32 = -1
     private var shuttingDown = false
 
+    init() {
+        if let custom = ProcessInfo.processInfo.environment["AGY_CUA_CONTROL_PIPE"],
+           !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            self.socketPath = custom.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            self.socketPath = "\(Self.instanceDir)/cua-\(ProcessInfo.processInfo.processIdentifier).sock"
+        }
+    }
+
     func run() {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
 
         overlay.initializeOnMainThread()
+        overlay.onIdleHidden = { [weak self] in
+            self?.killSwitch.disarm()
+        }
         killSwitch.onEscPressed = { [weak self] in
             self?.overlay.showCancelledFlash()
             self?.writeStderr("[MacCuaHelper] User pressed Esc — Computer Use cancelled.")
@@ -46,7 +59,8 @@ final class MacCuaHost {
             close(controlSocketFd)
             controlSocketFd = -1
         }
-        unlink(Self.socketPath)
+        // Section E / Item 11 fix: only unlink THIS instance's socket, never a sibling instance's!
+        unlink(socketPath)
         DispatchQueue.main.async { [weak self] in
             self?.killSwitch.dispose()
             self?.overlay.hide()
@@ -90,20 +104,18 @@ final class MacCuaHost {
             return [
                 "ok": true,
                 "pid": Int(ProcessInfo.processInfo.processIdentifier),
+                "socket": socketPath,
                 "cancelled": killSwitch.isCancelled,
                 "accessibilityTrusted": AXIsProcessTrusted(),
                 "screenCaptureTrusted": CGPreflightScreenCaptureAccess()
             ]
 
+        // Item 11 fix: Agent-callable turn_ended hides the overlay and disarms the hook,
+        // but NEVER clears a user-triggered Esc cancellation! Only the Stop hook socket clears Esc.
         case "turn_ended":
             killSwitch.disarm()
-            killSwitch.resetCancellation()
             overlay.hide()
-            return ["ok": true]
-
-        case "reset_cancel":
-            killSwitch.resetCancellation()
-            return ["ok": true]
+            return ["ok": true, "cancelled": killSwitch.isCancelled]
 
         case "list_windows":
             return try toJsonObject(WindowDiscovery.listWindows())
@@ -135,7 +147,9 @@ final class MacCuaHost {
                 return ["ok": true, "background": true, "note": "Kept window in background to avoid stealing focus. Pass force=true only if foreground activation is explicitly required."]
             }
             overlay.showActive(detail: "Activating \(win.processName)", targetBounds: win.bounds, isBackground: false, targetIsForeground: true)
-            try WindowDiscovery.activateWindow(win)
+            guard try WindowDiscovery.activateWindow(win) else {
+                throw CuaError("ACTIVATION_FAILED: Could not bring window \(wid) to the foreground.")
+            }
             return ["ok": true, "background": false]
 
         case "get_window_state":
@@ -320,14 +334,18 @@ final class MacCuaHost {
     }
 
     private func runControlSocketServer() {
-        unlink(Self.socketPath)
+        let dir = (socketPath as NSString).deletingLastPathComponent
+        if !dir.isEmpty {
+            try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        }
+        unlink(socketPath)
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return }
         controlSocketFd = fd
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
-        let pathBytes = Array(Self.socketPath.utf8)
+        let pathBytes = Array(socketPath.utf8)
         withUnsafeMutableBytes(of: &addr.sun_path) { raw in
             for (i, b) in pathBytes.enumerated() where i < raw.count - 1 {
                 raw[i] = b
@@ -351,10 +369,16 @@ final class MacCuaHost {
             if client < 0 { break }
             let n = read(client, &buffer, buffer.count)
             close(client)
-            if n > 0, let msg = String(bytes: buffer[0..<n], encoding: .utf8) {
-                if msg.lowercased().contains("turn_ended") {
+            if n > 0 {
+                let data = Data(buffer[0..<n])
+                if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let action = obj["action"] as? String,
+                   action.lowercased() == "turn_ended" {
+                    let source = (obj["source"] as? String)?.lowercased()
                     killSwitch.disarm()
-                    killSwitch.resetCancellation()
+                    if source == "stop_hook" {
+                        killSwitch.resetCancellation()
+                    }
                     overlay.hide()
                 }
             }

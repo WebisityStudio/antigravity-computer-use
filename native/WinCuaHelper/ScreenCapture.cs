@@ -79,7 +79,7 @@ internal sealed class ScreenCaptureEngine
         {
             if (!_cache.TryGetValue(screenshotId, out meta))
             {
-                throw new InvalidOperationException($"Unknown or expired screenshotId '{screenshotId}'. Capture a fresh screenshot first.");
+                throw new InvalidOperationException($"STALE_SCREENSHOT: Unknown or expired screenshotId '{screenshotId}'. Capture a fresh screenshot first.");
             }
         }
         else if (_latestByWindow.TryGetValue(windowId, out string? latestId))
@@ -87,17 +87,39 @@ internal sealed class ScreenCaptureEngine
             _cache.TryGetValue(latestId, out meta);
         }
 
-        if (meta != null && meta.ImageWidth > 0 && meta.ImageHeight > 0)
+        if (meta == null || meta.ImageWidth <= 0 || meta.ImageHeight <= 0)
         {
-            double scaleX = (double)meta.CaptureWidth / meta.ImageWidth;
-            double scaleY = (double)meta.CaptureHeight / meta.ImageHeight;
-            int sx = meta.OriginX + (int)Math.Round(x * scaleX);
-            int sy = meta.OriginY + (int)Math.Round(y * scaleY);
-            return (sx, sy, new IntPtr(meta.WindowId));
+            throw new InvalidOperationException(
+                $"STALE_SCREENSHOT: No cached screenshot found for window {windowId} (it may have expired or never been captured). Capture a fresh screenshot before using coordinate actions.");
         }
 
-        var rect = NativeMethods.GetAccurateWindowRect(new IntPtr(windowId));
-        return (rect.Left + (int)Math.Round(x), rect.Top + (int)Math.Round(y), new IntPtr(windowId));
+        IntPtr targetHwnd = new(meta.WindowId);
+        if (!NativeMethods.IsWindow(targetHwnd))
+        {
+            throw new InvalidOperationException($"Window {meta.WindowId} no longer exists.");
+        }
+
+        // Compare live window geometry against capture-time geometry (Item 4)
+        var liveRect = NativeMethods.GetAccurateWindowRect(targetHwnd);
+        if (liveRect.Width > 0 && liveRect.Height > 0)
+        {
+            if (Math.Abs(liveRect.Width - meta.CaptureWidth) > 2 ||
+                Math.Abs(liveRect.Height - meta.CaptureHeight) > 2)
+            {
+                throw new InvalidOperationException(
+                    $"STALE_SCREENSHOT: Window {meta.WindowId} resized from {meta.CaptureWidth}x{meta.CaptureHeight} to {liveRect.Width}x{liveRect.Height} since screenshot '{meta.Id}'. Capture a fresh screenshot first.");
+            }
+        }
+
+        // Shift origin by how far the window moved since capture time!
+        int liveOriginX = liveRect.Width > 0 ? liveRect.Left : meta.OriginX;
+        int liveOriginY = liveRect.Height > 0 ? liveRect.Top : meta.OriginY;
+
+        double scaleX = (double)meta.CaptureWidth / meta.ImageWidth;
+        double scaleY = (double)meta.CaptureHeight / meta.ImageHeight;
+        int sx = liveOriginX + (int)Math.Round(x * scaleX);
+        int sy = liveOriginY + (int)Math.Round(y * scaleY);
+        return (sx, sy, targetHwnd);
     }
 
     private ScreenshotDto? CaptureSingleWindow(
@@ -120,63 +142,111 @@ internal sealed class ScreenCaptureEngine
         int capH = dwmRect.Height > 0 ? dwmRect.Height : fullRect.Height;
         if (capW <= 0 || capH <= 0) return null;
 
-        using Bitmap? raw = CaptureWithPrintWindow(hwnd, fullRect, dwmRect)
-                            ?? CaptureWithScreenBitBlt(dwmRect);
+        string? warning = null;
+        Bitmap? raw = CaptureWithPrintWindow(hwnd, fullRect, dwmRect, out bool wasUniformBlack);
+
+        // Item 14: ONLY fall back to CopyFromScreen if WindowFromPoint verifies the target window
+        // is actually visible and uncovered across multiple sample points (never leak covering apps!).
+        if (raw == null || wasUniformBlack)
+        {
+            if (IsWindowUncoveredOnScreen(hwnd, dwmRect))
+            {
+                raw?.Dispose();
+                raw = CaptureWithScreenBitBlt(dwmRect);
+            }
+            else if (raw != null && wasUniformBlack)
+            {
+                warning = "PrintWindow returned a uniform black frame while window is occluded; screen BitBlt fallback skipped to avoid capturing covering windows.";
+            }
+            else
+            {
+                return null;
+            }
+        }
+
         if (raw == null) return null;
 
-        Bitmap finalBmp = raw;
-        bool disposeFinal = false;
-        if (maxWidth > 0 && raw.Width > maxWidth)
+        using (raw)
         {
-            double ratio = (double)maxWidth / raw.Width;
-            int newW = maxWidth;
-            int newH = Math.Max(1, (int)Math.Round(raw.Height * ratio));
-            finalBmp = ResizeBitmap(raw, newW, newH);
-            disposeFinal = true;
-        }
-
-        try
-        {
-            var (bytes, mimeType) = EncodeImage(finalBmp, format, quality);
-            string base64 = Convert.ToBase64String(bytes);
-
-            long idNum = Interlocked.Increment(ref _counter);
-            string shotId = $"shot_{ownerWindowId}_{idNum}";
-
-            var meta = new CachedScreenshotMeta
+            Bitmap finalBmp = raw;
+            bool disposeFinal = false;
+            if (maxWidth > 0 && raw.Width > maxWidth)
             {
-                Id = shotId,
-                WindowId = hwnd.ToInt64(),
-                OriginX = dwmRect.Left,
-                OriginY = dwmRect.Top,
-                CaptureWidth = capW,
-                CaptureHeight = capH,
-                ImageWidth = finalBmp.Width,
-                ImageHeight = finalBmp.Height,
-                CapturedAtUtc = DateTime.UtcNow
-            };
-            _cache[shotId] = meta;
+                double ratio = (double)maxWidth / raw.Width;
+                int newW = maxWidth;
+                int newH = Math.Max(1, (int)Math.Round(raw.Height * ratio));
+                finalBmp = ResizeBitmap(raw, newW, newH);
+                disposeFinal = true;
+            }
 
-            return new ScreenshotDto
+            try
             {
-                Id = shotId,
-                ZIndex = zIndex,
-                OriginX = dwmRect.Left,
-                OriginY = dwmRect.Top,
-                Width = finalBmp.Width,
-                Height = finalBmp.Height,
-                CaptureWidth = capW,
-                CaptureHeight = capH,
-                WindowId = hwnd.ToInt64(),
-                Title = NativeMethods.GetWindowTitle(hwnd),
-                MimeType = mimeType,
-                Base64 = base64
-            };
+                var (bytes, mimeType) = EncodeImage(finalBmp, format, quality);
+                string base64 = Convert.ToBase64String(bytes);
+
+                long idNum = Interlocked.Increment(ref _counter);
+                string shotId = $"shot_{ownerWindowId}_{idNum}";
+
+                var meta = new CachedScreenshotMeta
+                {
+                    Id = shotId,
+                    WindowId = hwnd.ToInt64(),
+                    OriginX = dwmRect.Left,
+                    OriginY = dwmRect.Top,
+                    CaptureWidth = capW,
+                    CaptureHeight = capH,
+                    ImageWidth = finalBmp.Width,
+                    ImageHeight = finalBmp.Height,
+                    CapturedAtUtc = DateTime.UtcNow
+                };
+                _cache[shotId] = meta;
+
+                return new ScreenshotDto
+                {
+                    Id = shotId,
+                    ZIndex = zIndex,
+                    OriginX = dwmRect.Left,
+                    OriginY = dwmRect.Top,
+                    Width = finalBmp.Width,
+                    Height = finalBmp.Height,
+                    CaptureWidth = capW,
+                    CaptureHeight = capH,
+                    WindowId = hwnd.ToInt64(),
+                    Title = NativeMethods.GetWindowTitle(hwnd),
+                    MimeType = mimeType,
+                    Base64 = base64,
+                    Warning = warning
+                };
+            }
+            finally
+            {
+                if (disposeFinal) finalBmp.Dispose();
+            }
         }
-        finally
+    }
+
+    private static bool IsWindowUncoveredOnScreen(IntPtr targetWindow, NativeMethods.RECT rect)
+    {
+        if (rect.Width < 10 || rect.Height < 10) return false;
+        NativeMethods.GetWindowThreadProcessId(targetWindow, out uint targetPid);
+
+        // Sample 5 points (center + 4 quadrants) to verify no covering app overlaps this area
+        (double fx, double fy)[] fractions = [(0.5, 0.5), (0.2, 0.2), (0.8, 0.2), (0.2, 0.8), (0.8, 0.8)];
+        foreach (var (fx, fy) in fractions)
         {
-            if (disposeFinal) finalBmp.Dispose();
+            int sx = rect.Left + (int)(rect.Width * fx);
+            int sy = rect.Top + (int)(rect.Height * fy);
+            IntPtr hit = NativeMethods.WindowFromPoint(new NativeMethods.POINT { X = sx, Y = sy });
+            if (hit == IntPtr.Zero) return false;
+
+            IntPtr root = NativeMethods.GetAncestor(hit, NativeMethods.GA_ROOT);
+            IntPtr rootOwner = NativeMethods.GetAncestor(hit, NativeMethods.GA_ROOTOWNER);
+            if (hit == targetWindow || root == targetWindow || rootOwner == targetWindow) continue;
+
+            NativeMethods.GetWindowThreadProcessId(root != IntPtr.Zero ? root : hit, out uint hitPid);
+            if (hitPid != targetPid) return false;
         }
+        return true;
     }
 
     private static (byte[] Bytes, string MimeType) EncodeImage(Bitmap bmp, string format, int quality)
@@ -189,7 +259,6 @@ internal sealed class ScreenCaptureEngine
             return (ms.ToArray(), "image/png");
         }
 
-        // Adaptive JPEG encoding: fast, crisp, and kept compact so MCP hosts inline it directly
         int q = Math.Clamp(quality, 35, 92);
         byte[] encoded = EncodeJpeg(bmp, q);
         if (encoded.Length > TargetMaxBytes && q > 58)
@@ -212,8 +281,9 @@ internal sealed class ScreenCaptureEngine
         return ms.ToArray();
     }
 
-    private static Bitmap? CaptureWithPrintWindow(IntPtr hwnd, NativeMethods.RECT fullRect, NativeMethods.RECT dwmRect)
+    private static Bitmap? CaptureWithPrintWindow(IntPtr hwnd, NativeMethods.RECT fullRect, NativeMethods.RECT dwmRect, out bool wasUniformBlack)
     {
+        wasUniformBlack = false;
         if (fullRect.Width <= 0 || fullRect.Height <= 0) return null;
 
         using var fullBmp = new Bitmap(fullRect.Width, fullRect.Height, PixelFormat.Format32bppArgb);
@@ -246,12 +316,7 @@ internal sealed class ScreenCaptureEngine
             cg.DrawImage(fullBmp, new Rectangle(0, 0, cropW, cropH), new Rectangle(cropX, cropY, cropW, cropH), GraphicsUnit.Pixel);
         }
 
-        if (IsUniformBlack(cropped))
-        {
-            cropped.Dispose();
-            return null;
-        }
-
+        wasUniformBlack = IsUniformBlack(cropped);
         return cropped;
     }
 

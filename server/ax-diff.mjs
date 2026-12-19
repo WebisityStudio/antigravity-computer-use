@@ -1,6 +1,22 @@
 // Token-efficient accessibility tree diffing per windowId (Codex-style).
-// Tracks previous tree snapshots and returns compact added/removed diffs when small,
-// or automatically returns the full tree when changes are large or diffing is disabled.
+// Tracks previous tree snapshots and returns compact added/removed diffs when safe,
+// automatically falling back to the full tree whenever any surviving element's [N] index
+// shifted (Item 3), changes are large, or diffing is disabled.
+
+const MAX_REMOVED_DIFF_LINES = 60;
+const MAX_ADDED_DIFF_LINES = 120;
+
+function parseIndexedLine(line) {
+  const m = /^(\s*)\[(\d+)\]\s+(.*)$/.exec(line);
+  if (!m) {
+    return { raw: line, idx: null, semantic: line };
+  }
+  return {
+    raw: line,
+    idx: Number(m[2]),
+    semantic: `${m[1]}${m[3]}`,
+  };
+}
 
 export class AxTreeDiffer {
   constructor() {
@@ -15,12 +31,30 @@ export class AxTreeDiffer {
     }
   }
 
+  snapshot() {
+    const copy = new Map();
+    for (const [k, v] of this.previousByWindow.entries()) {
+      copy.set(k, { ...v });
+    }
+    return copy;
+  }
+
+  restore(snap) {
+    this.previousByWindow = new Map();
+    if (snap instanceof Map) {
+      for (const [k, v] of snap.entries()) {
+        this.previousByWindow.set(k, { ...v });
+      }
+    }
+  }
+
   format(windowId, axState, options = {}) {
     if (!axState) return "";
 
     const key = String(windowId);
     const fullTree = axState.tree || "";
     const disableDiffing = Boolean(options.disableDiffing);
+    const updateBaseline = options.updateBaseline !== false;
 
     const headerParts = [];
     if (axState.focused_element) {
@@ -41,12 +75,14 @@ export class AxTreeDiffer {
     }
 
     const prev = this.previousByWindow.get(key);
-    this.previousByWindow.set(key, {
-      tree: fullTree,
-      focused: axState.focused_element || null,
-      selectedText: axState.selected_text || null,
-      documentText: axState.document_text || null,
-    });
+    if (updateBaseline) {
+      this.previousByWindow.set(key, {
+        tree: fullTree,
+        focused: axState.focused_element || null,
+        selectedText: axState.selected_text || null,
+        documentText: axState.document_text || null,
+      });
+    }
 
     const header = headerParts.length > 0 ? headerParts.join("\n") + "\n\n" : "";
     const truncNote = axState.truncated ? "\n[Note: accessibility tree truncated at node/time limit]" : "";
@@ -69,58 +105,93 @@ export class AxTreeDiffer {
     const oldLines = prev.tree ? prev.tree.split("\n") : [];
     const newLines = fullTree ? fullTree.split("\n") : [];
 
-    // Strip leading "[N] " when comparing semantic content so renumbering doesn't explode diffs,
-    // while always showing the NEW "[N]" index on added/changed lines!
-    const normalize = (line) => line.replace(/^(\s*)\[\d+\]\s+/, "$1");
-
-    const oldSet = new Map();
-    for (const l of oldLines) {
-      const norm = normalize(l);
-      oldSet.set(norm, (oldSet.get(norm) || 0) + 1);
-    }
-
-    const newSet = new Map();
+    // Item 3 fix: Compare WITH [N] indexes intact!
+    // If ANY unchanged semantic element shifted its [N] index, we MUST emit the full tree
+    // so the caller never clicks stale element indexes!
+    const exactNewCounts = new Map();
     for (const l of newLines) {
-      const norm = normalize(l);
-      newSet.set(norm, (newSet.get(norm) || 0) + 1);
+      exactNewCounts.set(l, (exactNewCounts.get(l) || 0) + 1);
+    }
+    const exactOldCounts = new Map();
+    for (const l of oldLines) {
+      exactOldCounts.set(l, (exactOldCounts.get(l) || 0) + 1);
     }
 
-    const removed = [];
-    const remainingNew = new Map(newSet);
+    const unmatchedOld = [];
+    const remNew = new Map(exactNewCounts);
     for (const l of oldLines) {
-      const norm = normalize(l);
-      const count = remainingNew.get(norm) || 0;
-      if (count > 0) {
-        remainingNew.set(norm, count - 1);
+      const c = remNew.get(l) || 0;
+      if (c > 0) {
+        remNew.set(l, c - 1);
       } else {
-        removed.push(`- ${l}`);
+        unmatchedOld.push(parseIndexedLine(l));
       }
     }
 
-    const added = [];
-    const remainingOld = new Map(oldSet);
+    const unmatchedNew = [];
+    const remOld = new Map(exactOldCounts);
     for (const l of newLines) {
-      const norm = normalize(l);
-      const count = remainingOld.get(norm) || 0;
-      if (count > 0) {
-        remainingOld.set(norm, count - 1);
+      const c = remOld.get(l) || 0;
+      if (c > 0) {
+        remOld.set(l, c - 1);
       } else {
-        added.push(`+ ${l}`);
+        unmatchedNew.push(parseIndexedLine(l));
       }
     }
+
+    // Detect whether any unchanged line's [N] index shifted
+    const unmatchedNewSemantics = new Map();
+    for (const item of unmatchedNew) {
+      if (item.idx != null) {
+        let idxs = unmatchedNewSemantics.get(item.semantic);
+        if (!idxs) {
+          idxs = new Set();
+          unmatchedNewSemantics.set(item.semantic, idxs);
+        }
+        idxs.add(item.idx);
+      }
+    }
+
+    let anyElementRenumbered = false;
+    for (const item of unmatchedOld) {
+      if (item.idx != null) {
+        const newIdxs = unmatchedNewSemantics.get(item.semantic);
+        if (newIdxs && newIdxs.size > 0) {
+          // Same semantic element exists in unmatchedNew with a different [N] index!
+          anyElementRenumbered = true;
+          break;
+        }
+      }
+    }
+
+    if (anyElementRenumbered) {
+      return `${header}Accessibility Tree (${axState.element_count || 0} elements; full tree emitted because element indexes shifted):\n${fullTree}${truncNote}`;
+    }
+
+    const removed = unmatchedOld.map((x) => `- ${x.raw}`);
+    const added = unmatchedNew.map((x) => `+ ${x.raw}`);
 
     const changeRatio = (added.length + removed.length) / Math.max(1, newLines.length);
-    // If many elements shifted or were renumbered significantly, emit full tree so element indexes stay crystal clear
     if (changeRatio > 0.45 || (added.length === 0 && removed.length === 0)) {
       return `${header}Accessibility Tree (${axState.element_count || 0} elements):\n${fullTree}${truncNote}`;
     }
 
-    const diffBody = [
-      `Accessibility Tree Diff (pass { disableDiffing: true } for full tree; latest element_count=${axState.element_count || 0}):`,
-      ...removed.slice(0, 60),
-      ...added.slice(0, 120),
-    ].join("\n");
+    const omittedRemoved = Math.max(0, removed.length - MAX_REMOVED_DIFF_LINES);
+    const omittedAdded = Math.max(0, added.length - MAX_ADDED_DIFF_LINES);
 
-    return `${header}${diffBody}${truncNote}`;
+    const diffLines = [
+      `Accessibility Tree Diff (pass { disableDiffing: true } for full tree; latest element_count=${axState.element_count || 0}):`,
+      ...removed.slice(0, MAX_REMOVED_DIFF_LINES),
+      ...added.slice(0, MAX_ADDED_DIFF_LINES),
+    ];
+
+    if (omittedRemoved > 0 || omittedAdded > 0) {
+      const parts = [];
+      if (omittedRemoved > 0) parts.push(`${omittedRemoved} removed`);
+      if (omittedAdded > 0) parts.push(`${omittedAdded} added`);
+      diffLines.push(`[Diff truncated: ${parts.join(" and ")} lines omitted; pass { disableDiffing: true } for full tree]`);
+    }
+
+    return `${header}${diffLines.join("\n")}${truncNote}`;
   }
 }

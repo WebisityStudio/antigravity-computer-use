@@ -11,6 +11,8 @@ final class OverlayManager {
     private var idleTimer: Timer?
     private var flashTimer: Timer?
 
+    var onIdleHidden: (() -> Void)?
+
     init() {
         enabled = ProcessInfo.processInfo.environment["AGY_CUA_OVERLAY"] != "0"
     }
@@ -22,9 +24,15 @@ final class OverlayManager {
     }
 
     func showActive(detail: String? = nil, targetBounds: WindowBounds? = nil, isBackground: Bool = true, targetIsForeground: Bool = false) {
-        guard enabled else { return }
         DispatchQueue.main.async { [weak self] in
-            guard let self = self, let pill = self.pillWindow else { return }
+            guard let self = self else { return }
+            self.idleTimer?.invalidate()
+            self.idleTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: false) { [weak self] _ in
+                self?.hideOnMain()
+                self?.onIdleHidden?()
+            }
+
+            guard self.enabled, let pill = self.pillWindow else { return }
             self.flashTimer?.invalidate()
             self.flashTimer = nil
 
@@ -45,11 +53,6 @@ final class OverlayManager {
 
             // Only draw the highlight frame when the target window is actually frontmost
             self.updateHighlight(targetBounds: targetIsForeground ? targetBounds : nil)
-
-            self.idleTimer?.invalidate()
-            self.idleTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: false) { [weak self] _ in
-                self?.hideOnMain()
-            }
         }
     }
 

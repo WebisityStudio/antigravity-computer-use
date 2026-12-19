@@ -31,6 +31,16 @@ final class EscapeKillSwitch {
             options: .listenOnly,
             eventsOfInterest: mask,
             callback: { _, type, event, userInfo in
+                // Section E fix: re-enable the event tap if macOS disables it on timeout or user input!
+                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                    if let userInfo = userInfo {
+                        let me = Unmanaged<EscapeKillSwitch>.fromOpaque(userInfo).takeUnretainedValue()
+                        if let tap = me.eventTap {
+                            CGEvent.tapEnable(tap: tap, enable: true)
+                        }
+                    }
+                    return Unmanaged.passUnretained(event)
+                }
                 guard type == .keyDown, let userInfo = userInfo else {
                     return Unmanaged.passUnretained(event)
                 }

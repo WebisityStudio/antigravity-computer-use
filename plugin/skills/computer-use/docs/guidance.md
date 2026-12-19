@@ -36,5 +36,5 @@ Enforced by both the native helpers and `PreToolUse` hooks:
 - **`USER_CANCELLED` (Esc pressed):** Stop issuing app input immediately and inform the user.
 - **`DESKTOP_LOCKED`:** Stop immediately and ask the user to unlock the machine.
 - **`PERMISSION_REQUIRED` (macOS):** Instruct the user to enable **Accessibility** and **Screen & System Audio Recording** in *System Settings → Privacy & Security* for Antigravity (or their terminal host / `MacCuaHelper`) and retry.
-- **Occluded point error (Windows):** Call `await app.activate()`, refresh state, and retry once.
+- **Occluded point or foreground-required error (Windows):** Pass `{ foreground: true }` on the action (or call `await app.activate({ force: true })`), refresh state, and retry once.
 - **Elevated (Administrator) window (Windows):** Inform the user clearly if `SendInput` fails due to UIPI elevation mismatch.

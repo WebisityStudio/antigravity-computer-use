@@ -112,13 +112,24 @@ enum SafetyGuard {
         }
     }
 
+    private static let blockedLaunchExtensions: Set<String> = [
+        "command", "sh", "zsh", "bash", "csh", "fish",
+        "scpt", "scptd", "applescript", "osa", "workflow",
+        "terminal", "tool", "pkg", "dmg", "py", "rb", "pl", "js"
+    ]
+
     static func ensureAppLaunchAllowed(_ appSpec: String) throws {
         try ensureDesktopUnlocked()
         let trimmed = appSpec.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
             throw CuaError("App identifier cannot be empty.")
         }
-        let base = URL(fileURLWithPath: trimmed).deletingPathExtension().lastPathComponent
+        let url = URL(fileURLWithPath: trimmed)
+        let ext = url.pathExtension.lowercased()
+        if !ext.isEmpty && blockedLaunchExtensions.contains(ext) {
+            throw CuaError("SAFETY_DENY: Launching script/command file '\(appSpec)' (.\(ext)) is blocked. Only .app applications and bundle IDs can be launched.")
+        }
+        let base = url.deletingPathExtension().lastPathComponent
         if isProcessBlocked(processName: base, bundleId: trimmed) {
             throw CuaError("SAFETY_DENY: Launching '\(appSpec)' is blocked by Computer Use safety policy.")
         }

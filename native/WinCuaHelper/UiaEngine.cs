@@ -6,6 +6,13 @@ using System.Windows.Automation;
 
 namespace WinCuaHelper;
 
+internal enum PatternCallStatus
+{
+    Completed,
+    PendingTimeout,
+    Failed
+}
+
 internal sealed class IndexedElement
 {
     public required int Index { get; init; }
@@ -23,8 +30,10 @@ internal sealed class UiaEngine
     private const int MaxDepth = 14;
     private const int MaxDocumentTextLen = 4000;
     private const int TimeoutMs = 4500;
+    private const int PatternTimeoutMs = 3000;
 
     private readonly ConcurrentDictionary<long, Dictionary<int, IndexedElement>> _elementCache = new();
+    private readonly ConcurrentDictionary<long, AutomationElement> _lastTargetElement = new();
 
     public AccessibilityStateDto CaptureTree(IntPtr targetWindow)
     {
@@ -113,68 +122,35 @@ internal sealed class UiaEngine
         try
         {
             var focused = AutomationElement.FocusedElement;
-            if (focused != null)
+            if (focused != null && ElementBelongsToWindow(focused, targetWindow))
             {
-                NativeMethods.GetWindowThreadProcessId(targetWindow, out uint targetPid);
-                bool belongsToTarget = focused.Current.ProcessId == (int)targetPid;
-                if (!belongsToTarget)
+                if (focusedLine == null)
                 {
-                    // UWP / ApplicationFrameHost hosts child UIA trees in a child app process
-                    IntPtr focusedHwnd = new(focused.Current.NativeWindowHandle);
-                    if (focusedHwnd != IntPtr.Zero)
-                    {
-                        IntPtr anc = NativeMethods.GetAncestor(focusedHwnd, NativeMethods.GA_ROOT);
-                        if (anc == targetWindow) belongsToTarget = true;
-                    }
-                    else
-                    {
-                        var cur = focused;
-                        for (int hops = 0; hops < 12 && cur != null; hops++)
-                        {
-                            try
-                            {
-                                if (cur.Current.NativeWindowHandle == targetWindow.ToInt32())
-                                {
-                                    belongsToTarget = true;
-                                    break;
-                                }
-                                cur = TreeWalker.ControlViewWalker.GetParent(cur);
-                            }
-                            catch { break; }
-                        }
-                    }
+                    string ct = ShortControlType(focused.Current.ControlType);
+                    string nm = Clean(focused.Current.Name, 80);
+                    focusedLine = $"{ct} \"{nm}\" (focused)";
                 }
 
-                if (belongsToTarget)
+                if (selectedText == null && focused.TryGetCurrentPattern(TextPattern.Pattern, out object? tpObj) && tpObj is TextPattern tp)
                 {
-                    if (focusedLine == null)
+                    var sel = tp.GetSelection();
+                    if (sel is { Length: > 0 })
                     {
-                        string ct = ShortControlType(focused.Current.ControlType);
-                        string nm = Clean(focused.Current.Name, 80);
-                        focusedLine = $"{ct} \"{nm}\" (focused)";
+                        string s = sel[0].GetText(500);
+                        if (!string.IsNullOrEmpty(s)) selectedText = s;
                     }
-
-                    if (selectedText == null && focused.TryGetCurrentPattern(TextPattern.Pattern, out object? tpObj) && tpObj is TextPattern tp)
+                    if (documentText == null)
                     {
-                        var sel = tp.GetSelection();
-                        if (sel is { Length: > 0 })
-                        {
-                            string s = sel[0].GetText(500);
-                            if (!string.IsNullOrEmpty(s)) selectedText = s;
-                        }
-                        if (documentText == null)
-                        {
-                            string doc = tp.DocumentRange.GetText(MaxDocumentTextLen);
-                            if (!string.IsNullOrEmpty(doc)) documentText = doc;
-                        }
+                        string doc = tp.DocumentRange.GetText(MaxDocumentTextLen);
+                        if (!string.IsNullOrEmpty(doc)) documentText = doc;
                     }
-                    else if (documentText == null && focused.TryGetCurrentPattern(ValuePattern.Pattern, out object? vpObj) && vpObj is ValuePattern vp)
+                }
+                else if (documentText == null && focused.TryGetCurrentPattern(ValuePattern.Pattern, out object? vpObj) && vpObj is ValuePattern vp)
+                {
+                    string v = vp.Current.Value ?? "";
+                    if (!string.IsNullOrEmpty(v))
                     {
-                        string v = vp.Current.Value ?? "";
-                        if (!string.IsNullOrEmpty(v))
-                        {
-                            documentText = v.Length > MaxDocumentTextLen ? v[..MaxDocumentTextLen] + "..." : v;
-                        }
+                        documentText = v.Length > MaxDocumentTextLen ? v[..MaxDocumentTextLen] + "..." : v;
                     }
                 }
             }
@@ -382,7 +358,6 @@ internal sealed class UiaEngine
                 nextDepth = depth + 1;
             }
 
-            // Walk children using cached TreeWalker
             AutomationElement? child = null;
             try
             {
@@ -426,17 +401,86 @@ internal sealed class UiaEngine
         return entry;
     }
 
+    public void RememberClickedElement(long windowId, int elementIndex)
+    {
+        if (_elementCache.TryGetValue(windowId, out var map) && map.TryGetValue(elementIndex, out var entry))
+        {
+            _lastTargetElement[windowId] = entry.Element;
+        }
+    }
+
+    public void RememberClickedElementAtPoint(long windowId, IntPtr rootWindow, int screenX, int screenY)
+    {
+        AutomationElement? best = null;
+        double bestArea = double.MaxValue;
+
+        if (_elementCache.TryGetValue(windowId, out var map))
+        {
+            foreach (var kv in map)
+            {
+                var e = kv.Value;
+                if (e.Index == 1) continue;
+                if (!TryGetLiveVisibleBounds(e.Element, out Rect r)) continue;
+                if (screenX >= r.Left && screenX <= r.Right && screenY >= r.Top && screenY <= r.Bottom)
+                {
+                    double area = r.Width * r.Height;
+                    if (area < bestArea)
+                    {
+                        bestArea = area;
+                        best = e.Element;
+                    }
+                }
+            }
+        }
+
+        if (best == null)
+        {
+            // Fallback: inspect live Edit/Document descendants (helpful for WPF before getAXState is called)
+            try
+            {
+                var root = AutomationElement.FromHandle(rootWindow);
+                if (root != null)
+                {
+                    var cond = new OrCondition(
+                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
+                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document));
+                    var edits = root.FindAll(TreeScope.Descendants, cond);
+                    for (int i = 0; i < edits.Count; i++)
+                    {
+                        var el = edits[i];
+                        if (!TryGetLiveVisibleBounds(el, out Rect r)) continue;
+                        if (screenX >= r.Left && screenX <= r.Right && screenY >= r.Top && screenY <= r.Bottom)
+                        {
+                            double area = r.Width * r.Height;
+                            if (area < bestArea)
+                            {
+                                bestArea = area;
+                                best = el;
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        if (best != null)
+        {
+            _lastTargetElement[windowId] = best;
+        }
+    }
+
     public (int ScreenX, int ScreenY, IntPtr SourceWindow) GetElementClickPoint(long windowId, int elementIndex)
     {
         var entry = GetIndexedElement(windowId, elementIndex);
         SafetyGuard.EnsureWindowAllowed(entry.SourceWindow);
 
-        // Try scrolling into view if supported
+        // Try scrolling into view if supported (with modal/hang timeout)
         try
         {
             if (entry.Element.TryGetCurrentPattern(ScrollItemPattern.Pattern, out object? sipObj) && sipObj is ScrollItemPattern sip)
             {
-                sip.ScrollIntoView();
+                RunPatternWithTimeout(() => sip.ScrollIntoView(), out _, 1500);
                 Thread.Sleep(60);
             }
         }
@@ -473,13 +517,34 @@ internal sealed class UiaEngine
         return (cx, cy, entry.SourceWindow);
     }
 
-    public bool TryBackgroundClickElement(long windowId, int elementIndex, out string methodUsed)
+    // Items 2, 5, 13 fix:
+    // - Never run click patterns on Edit/Document elements (they need a normal mouse click to focus/position caret).
+    // - On ancestor hops (hop > 0), ONLY try InvokePattern (never ExpandCollapse/Toggle/Select!).
+    // - Run pattern calls on a worker thread with 3s timeout so modal dialogs never deadlock the helper.
+    // - Return nearest native HWND so background key/Delete routing targets the selected control.
+    public bool TryBackgroundClickElement(
+        long windowId,
+        int elementIndex,
+        out string methodUsed,
+        out bool pending,
+        out IntPtr elementHwnd)
     {
         methodUsed = "";
+        pending = false;
+        elementHwnd = IntPtr.Zero;
+
         var entry = GetIndexedElement(windowId, elementIndex);
         SafetyGuard.EnsureWindowAllowed(entry.SourceWindow);
+        _lastTargetElement[windowId] = entry.Element;
 
-        // Try element itself, then up to 2 ancestor controls (e.g. Text span inside a WebView2/WPF Button)
+        // Item 5: Edit and Document controls must receive normal clicks, never ancestor/pattern actions.
+        if (entry.ControlType is "Edit" or "Document")
+        {
+            return false;
+        }
+
+        elementHwnd = FindNearestNativeHwnd(entry.Element, entry.SourceWindow);
+
         AutomationElement? candidate = entry.Element;
         for (int hop = 0; hop < 3 && candidate != null; hop++)
         {
@@ -487,43 +552,96 @@ internal sealed class UiaEngine
             {
                 if (candidate.TryGetCurrentPattern(InvokePattern.Pattern, out object? invObj) && invObj is InvokePattern inv)
                 {
-                    inv.Invoke();
-                    Thread.Sleep(60);
-                    methodUsed = hop == 0 ? "uia:Invoke" : "uia:ParentInvoke";
-                    return true;
-                }
-                if (candidate.TryGetCurrentPattern(TogglePattern.Pattern, out object? togObj) && togObj is TogglePattern tog)
-                {
-                    tog.Toggle();
-                    Thread.Sleep(60);
-                    methodUsed = hop == 0 ? "uia:Toggle" : "uia:ParentToggle";
-                    return true;
-                }
-                if (candidate.TryGetCurrentPattern(SelectionItemPattern.Pattern, out object? selObj) && selObj is SelectionItemPattern sel)
-                {
-                    sel.Select();
-                    Thread.Sleep(60);
-                    methodUsed = hop == 0 ? "uia:Select" : "uia:ParentSelect";
-                    return true;
-                }
-                if (candidate.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out object? expObj) && expObj is ExpandCollapsePattern exp)
-                {
-                    var st = exp.Current.ExpandCollapseState;
-                    if (st == ExpandCollapseState.Collapsed)
+                    var st = RunPatternWithTimeout(() => inv.Invoke(), out _, PatternTimeoutMs);
+                    if (st == PatternCallStatus.PendingTimeout)
                     {
-                        exp.Expand();
-                        Thread.Sleep(80);
-                        methodUsed = "uia:Expand";
+                        pending = true;
+                        methodUsed = hop == 0 ? "uia:Invoke" : "uia:ParentInvoke";
                         return true;
                     }
-                    if (st == ExpandCollapseState.Expanded)
+                    if (st == PatternCallStatus.Completed)
                     {
-                        exp.Collapse();
-                        Thread.Sleep(80);
-                        methodUsed = "uia:Collapse";
+                        Thread.Sleep(60);
+                        methodUsed = hop == 0 ? "uia:Invoke" : "uia:ParentInvoke";
                         return true;
                     }
                 }
+
+                // Item 5: On ancestors (hop > 0), ONLY try InvokePattern — never Toggle/Select/ExpandCollapse!
+                if (hop == 0)
+                {
+                    if (candidate.TryGetCurrentPattern(TogglePattern.Pattern, out object? togObj) && togObj is TogglePattern tog)
+                    {
+                        var st = RunPatternWithTimeout(() => tog.Toggle(), out _, PatternTimeoutMs);
+                        if (st == PatternCallStatus.PendingTimeout)
+                        {
+                            pending = true;
+                            methodUsed = "uia:Toggle";
+                            return true;
+                        }
+                        if (st == PatternCallStatus.Completed)
+                        {
+                            Thread.Sleep(60);
+                            methodUsed = "uia:Toggle";
+                            return true;
+                        }
+                    }
+
+                    if (candidate.TryGetCurrentPattern(SelectionItemPattern.Pattern, out object? selObj) && selObj is SelectionItemPattern sel)
+                    {
+                        var st = RunPatternWithTimeout(() => sel.Select(), out _, PatternTimeoutMs);
+                        if (st == PatternCallStatus.PendingTimeout)
+                        {
+                            pending = true;
+                            methodUsed = "uia:Select";
+                            return true;
+                        }
+                        if (st == PatternCallStatus.Completed)
+                        {
+                            Thread.Sleep(60);
+                            methodUsed = "uia:Select";
+                            return true;
+                        }
+                    }
+
+                    if (candidate.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out object? expObj) && expObj is ExpandCollapsePattern exp)
+                    {
+                        var curState = exp.Current.ExpandCollapseState;
+                        if (curState == ExpandCollapseState.Collapsed)
+                        {
+                            var st = RunPatternWithTimeout(() => exp.Expand(), out _, PatternTimeoutMs);
+                            if (st == PatternCallStatus.PendingTimeout)
+                            {
+                                pending = true;
+                                methodUsed = "uia:Expand";
+                                return true;
+                            }
+                            if (st == PatternCallStatus.Completed)
+                            {
+                                Thread.Sleep(80);
+                                methodUsed = "uia:Expand";
+                                return true;
+                            }
+                        }
+                        else if (curState == ExpandCollapseState.Expanded)
+                        {
+                            var st = RunPatternWithTimeout(() => exp.Collapse(), out _, PatternTimeoutMs);
+                            if (st == PatternCallStatus.PendingTimeout)
+                            {
+                                pending = true;
+                                methodUsed = "uia:Collapse";
+                                return true;
+                            }
+                            if (st == PatternCallStatus.Completed)
+                            {
+                                Thread.Sleep(80);
+                                methodUsed = "uia:Collapse";
+                                return true;
+                            }
+                        }
+                    }
+                }
+
                 candidate = TreeWalker.ControlViewWalker.GetParent(candidate);
             }
             catch
@@ -535,11 +653,11 @@ internal sealed class UiaEngine
         return false;
     }
 
+    // Item 4 fix: ALWAYS verify live BoundingRectangle before matching a cached element!
     public int? FindInteractiveElementAtPoint(long windowId, int screenX, int screenY)
     {
         if (!_elementCache.TryGetValue(windowId, out var map)) return null;
 
-        // Pick the smallest (most specific) cached interactive element containing (screenX, screenY)
         int? bestIndex = null;
         double bestArea = double.MaxValue;
 
@@ -547,8 +665,10 @@ internal sealed class UiaEngine
         {
             var e = kv.Value;
             if (e.Index == 1 || e.Actions.Count == 0) continue;
-            var r = e.Bounds;
-            if (r.IsEmpty || r.Width <= 0 || r.Height <= 0) continue;
+            if (e.ControlType is "Edit" or "Document") continue;
+
+            // Only trust the cached element if its LIVE BoundingRectangle contains (screenX, screenY)
+            if (!TryGetLiveVisibleBounds(e.Element, out Rect r)) continue;
             if (screenX >= r.Left && screenX <= r.Right && screenY >= r.Top && screenY <= r.Bottom)
             {
                 double area = r.Width * r.Height;
@@ -563,19 +683,92 @@ internal sealed class UiaEngine
         return bestIndex;
     }
 
-    public bool TryBackgroundScrollElement(long windowId, int elementIndex, int scrollX, int scrollY)
+    // Medium fix: honor scroll magnitude proportionally instead of moving only 1 small step!
+    public bool TryBackgroundScrollElement(long windowId, int elementIndex, int scrollX, int scrollY, out bool pending)
     {
+        pending = false;
         var entry = GetIndexedElement(windowId, elementIndex);
         SafetyGuard.EnsureWindowAllowed(entry.SourceWindow);
 
         try
         {
-            if (entry.Element.TryGetCurrentPattern(ScrollPattern.Pattern, out object? spObj) && spObj is ScrollPattern sp)
+            if (!entry.Element.TryGetCurrentPattern(ScrollPattern.Pattern, out object? spObj) || spObj is not ScrollPattern sp)
             {
-                ScrollAmount h = scrollX > 0 ? ScrollAmount.SmallIncrement : (scrollX < 0 ? ScrollAmount.SmallDecrement : ScrollAmount.NoAmount);
-                ScrollAmount v = scrollY > 0 ? ScrollAmount.SmallIncrement : (scrollY < 0 ? ScrollAmount.SmallDecrement : ScrollAmount.NoAmount);
-                sp.Scroll(h, v);
-                Thread.Sleep(60);
+                return false;
+            }
+
+            bool wantV = scrollY != 0;
+            bool wantH = scrollX != 0;
+            if (wantV && !sp.Current.VerticallyScrollable && !wantH) return false;
+            if (wantH && !sp.Current.HorizontallyScrollable && !wantV) return false;
+
+            var sw = Stopwatch.StartNew();
+            bool movedAny = false;
+
+            if (wantV && sp.Current.VerticallyScrollable)
+            {
+                ScrollAmount vAmt = scrollY > 0 ? ScrollAmount.SmallIncrement : ScrollAmount.SmallDecrement;
+                // 120 units = 1 wheel notch (~3 small lines on standard Windows settings)
+                int notches = Math.Max(1, (int)Math.Round(Math.Abs(scrollY) / 120.0));
+                int steps = Math.Clamp(Math.Abs(scrollY) < 120 ? 1 : notches * 3, 1, 150);
+
+                for (int i = 0; i < steps; i++)
+                {
+                    if (sw.ElapsedMilliseconds > 2500) break;
+                    double beforePct = -1;
+                    try { beforePct = sp.Current.VerticalScrollPercent; } catch { }
+
+                    var st = RunPatternWithTimeout(() => sp.Scroll(ScrollAmount.NoAmount, vAmt), out _, PatternTimeoutMs);
+                    if (st == PatternCallStatus.PendingTimeout)
+                    {
+                        pending = true;
+                        return true;
+                    }
+                    if (st == PatternCallStatus.Failed) break;
+                    movedAny = true;
+
+                    double afterPct = -1;
+                    try { afterPct = sp.Current.VerticalScrollPercent; } catch { }
+                    if (beforePct >= 0 && afterPct >= 0 && Math.Abs(afterPct - beforePct) < 0.0001)
+                    {
+                        break; // Reached top or bottom boundary
+                    }
+                }
+            }
+
+            if (wantH && sp.Current.HorizontallyScrollable)
+            {
+                ScrollAmount hAmt = scrollX > 0 ? ScrollAmount.SmallIncrement : ScrollAmount.SmallDecrement;
+                int notches = Math.Max(1, (int)Math.Round(Math.Abs(scrollX) / 120.0));
+                int steps = Math.Clamp(Math.Abs(scrollX) < 120 ? 1 : notches * 3, 1, 150);
+
+                for (int i = 0; i < steps; i++)
+                {
+                    if (sw.ElapsedMilliseconds > 2500) break;
+                    double beforePct = -1;
+                    try { beforePct = sp.Current.HorizontalScrollPercent; } catch { }
+
+                    var st = RunPatternWithTimeout(() => sp.Scroll(hAmt, ScrollAmount.NoAmount), out _, PatternTimeoutMs);
+                    if (st == PatternCallStatus.PendingTimeout)
+                    {
+                        pending = true;
+                        return true;
+                    }
+                    if (st == PatternCallStatus.Failed) break;
+                    movedAny = true;
+
+                    double afterPct = -1;
+                    try { afterPct = sp.Current.HorizontalScrollPercent; } catch { }
+                    if (beforePct >= 0 && afterPct >= 0 && Math.Abs(afterPct - beforePct) < 0.0001)
+                    {
+                        break;
+                    }
+                }
+            }
+
+            if (movedAny)
+            {
+                Thread.Sleep(50);
                 return true;
             }
         }
@@ -583,21 +776,135 @@ internal sealed class UiaEngine
         return false;
     }
 
-    public bool TryAppendValue(long windowId, int elementIndex, string text)
+    public bool TrySetValue(long windowId, int elementIndex, string value, out bool pending)
     {
+        pending = false;
         var entry = GetIndexedElement(windowId, elementIndex);
         SafetyGuard.EnsureWindowAllowed(entry.SourceWindow);
+        _lastTargetElement[windowId] = entry.Element;
 
         try
         {
             if (entry.Element.TryGetCurrentPattern(ValuePattern.Pattern, out object? vpObj) && vpObj is ValuePattern vp)
+            {
+                if (!vp.Current.IsReadOnly)
+                {
+                    var st = RunPatternWithTimeout(() => vp.SetValue(value), out _, PatternTimeoutMs);
+                    if (st == PatternCallStatus.PendingTimeout)
+                    {
+                        pending = true;
+                        return true;
+                    }
+                    if (st == PatternCallStatus.Completed)
+                    {
+                        Thread.Sleep(80);
+                        return true;
+                    }
+                }
+            }
+        }
+        catch { }
+
+        return false;
+    }
+
+    // Medium fix: snapshot & fallback for background typing into WPF / HWND-less editable controls
+    public bool TryReadActiveEditableText(
+        IntPtr rootWindow,
+        out AutomationElement? editElement,
+        out string? textValue,
+        out bool canUseValuePattern,
+        out bool isPassword)
+    {
+        editElement = null;
+        textValue = null;
+        canUseValuePattern = false;
+        isPassword = false;
+
+        AutomationElement? candidate = FindActiveEditableElement(rootWindow);
+        if (candidate == null) return false;
+
+        try
+        {
+            isPassword = candidate.Current.IsPassword;
+        }
+        catch { }
+
+        editElement = candidate;
+        if (isPassword) return true;
+
+        try
+        {
+            if (candidate.TryGetCurrentPattern(ValuePattern.Pattern, out object? vpObj) && vpObj is ValuePattern vp)
+            {
+                textValue = vp.Current.Value ?? "";
+                canUseValuePattern = !vp.Current.IsReadOnly;
+                return true;
+            }
+        }
+        catch { }
+
+        try
+        {
+            if (candidate.TryGetCurrentPattern(TextPattern.Pattern, out object? tpObj) && tpObj is TextPattern tp)
+            {
+                textValue = tp.DocumentRange.GetText(MaxDocumentTextLen) ?? "";
+                canUseValuePattern = false;
+                return true;
+            }
+        }
+        catch { }
+
+        return false;
+    }
+
+    public static bool TryReadElementText(AutomationElement element, out string? textValue)
+    {
+        textValue = null;
+        try
+        {
+            if (element.TryGetCurrentPattern(ValuePattern.Pattern, out object? vpObj) && vpObj is ValuePattern vp)
+            {
+                textValue = vp.Current.Value ?? "";
+                return true;
+            }
+        }
+        catch { }
+
+        try
+        {
+            if (element.TryGetCurrentPattern(TextPattern.Pattern, out object? tpObj) && tpObj is TextPattern tp)
+            {
+                textValue = tp.DocumentRange.GetText(MaxDocumentTextLen) ?? "";
+                return true;
+            }
+        }
+        catch { }
+
+        return false;
+    }
+
+    public static bool TryAppendValueToElement(AutomationElement element, string text, out bool pending)
+    {
+        pending = false;
+        try
+        {
+            if (element.TryGetCurrentPattern(ValuePattern.Pattern, out object? vpObj) && vpObj is ValuePattern vp)
             {
                 if (!vp.Current.IsReadOnly)
                 {
                     string existing = vp.Current.Value ?? "";
-                    vp.SetValue(existing + text);
-                    Thread.Sleep(50);
-                    return true;
+                    var st = RunPatternWithTimeout(() => vp.SetValue(existing + text), out _, PatternTimeoutMs);
+                    if (st == PatternCallStatus.PendingTimeout)
+                    {
+                        pending = true;
+                        return true;
+                    }
+                    if (st == PatternCallStatus.Completed)
+                    {
+                        Thread.Sleep(50);
+                        return true;
+                    }
                 }
             }
         }
@@ -605,29 +912,7 @@ internal sealed class UiaEngine
         return false;
     }
 
-    public bool TrySetValue(long windowId, int elementIndex, string value)
-    {
-        var entry = GetIndexedElement(windowId, elementIndex);
-        SafetyGuard.EnsureWindowAllowed(entry.SourceWindow);
-
-        try
-        {
-            if (entry.Element.TryGetCurrentPattern(ValuePattern.Pattern, out object? vpObj) && vpObj is ValuePattern vp)
-            {
-                if (!vp.Current.IsReadOnly)
-                {
-                    vp.SetValue(value);
-                    Thread.Sleep(80);
-                    return true;
-                }
-            }
-        }
-        catch { }
-
-        return false;
-    }
-
-    public void PerformSecondaryAction(long windowId, int elementIndex, string action)
+    public bool PerformSecondaryAction(long windowId, int elementIndex, string action)
     {
         var entry = GetIndexedElement(windowId, elementIndex);
         SafetyGuard.EnsureWindowAllowed(entry.SourceWindow);
@@ -642,90 +927,330 @@ internal sealed class UiaEngine
             case "click":
                 if (el.TryGetCurrentPattern(InvokePattern.Pattern, out object? invObj) && invObj is InvokePattern inv)
                 {
-                    inv.Invoke();
-                    Thread.Sleep(100);
-                    return;
+                    return RunRequiredPattern(() => inv.Invoke(), 100);
                 }
                 throw new InvalidOperationException($"Element [{elementIndex}] does not support Invoke.");
 
             case "toggle":
                 if (el.TryGetCurrentPattern(TogglePattern.Pattern, out object? togObj) && togObj is TogglePattern tog)
                 {
-                    tog.Toggle();
-                    Thread.Sleep(100);
-                    return;
+                    return RunRequiredPattern(() => tog.Toggle(), 100);
                 }
                 throw new InvalidOperationException($"Element [{elementIndex}] does not support Toggle.");
 
             case "expand":
                 if (el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out object? expObj) && expObj is ExpandCollapsePattern exp)
                 {
-                    exp.Expand();
-                    Thread.Sleep(120);
-                    return;
+                    return RunRequiredPattern(() => exp.Expand(), 120);
                 }
                 throw new InvalidOperationException($"Element [{elementIndex}] does not support Expand.");
 
             case "collapse":
                 if (el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out object? colObj) && colObj is ExpandCollapsePattern col)
                 {
-                    col.Collapse();
-                    Thread.Sleep(100);
-                    return;
+                    return RunRequiredPattern(() => col.Collapse(), 100);
                 }
                 throw new InvalidOperationException($"Element [{elementIndex}] does not support Collapse.");
 
             case "select":
                 if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out object? selObj) && selObj is SelectionItemPattern sel)
                 {
-                    sel.Select();
-                    Thread.Sleep(100);
-                    return;
+                    return RunRequiredPattern(() => sel.Select(), 100);
                 }
                 throw new InvalidOperationException($"Element [{elementIndex}] does not support Select.");
 
             case "scroll up":
-                ScrollPatternAction(el, elementIndex, ScrollAmount.NoAmount, ScrollAmount.SmallDecrement);
-                return;
+                return ScrollPatternAction(el, elementIndex, ScrollAmount.NoAmount, ScrollAmount.SmallDecrement);
             case "scroll down":
-                ScrollPatternAction(el, elementIndex, ScrollAmount.NoAmount, ScrollAmount.SmallIncrement);
-                return;
+                return ScrollPatternAction(el, elementIndex, ScrollAmount.NoAmount, ScrollAmount.SmallIncrement);
             case "scroll left":
-                ScrollPatternAction(el, elementIndex, ScrollAmount.SmallDecrement, ScrollAmount.NoAmount);
-                return;
+                return ScrollPatternAction(el, elementIndex, ScrollAmount.SmallDecrement, ScrollAmount.NoAmount);
             case "scroll right":
-                ScrollPatternAction(el, elementIndex, ScrollAmount.SmallIncrement, ScrollAmount.NoAmount);
-                return;
+                return ScrollPatternAction(el, elementIndex, ScrollAmount.SmallIncrement, ScrollAmount.NoAmount);
             case "page up":
-                ScrollPatternAction(el, elementIndex, ScrollAmount.NoAmount, ScrollAmount.LargeDecrement);
-                return;
+                return ScrollPatternAction(el, elementIndex, ScrollAmount.NoAmount, ScrollAmount.LargeDecrement);
             case "page down":
-                ScrollPatternAction(el, elementIndex, ScrollAmount.NoAmount, ScrollAmount.LargeIncrement);
-                return;
+                return ScrollPatternAction(el, elementIndex, ScrollAmount.NoAmount, ScrollAmount.LargeIncrement);
 
             case "focus":
-                el.SetFocus();
-                Thread.Sleep(60);
-                return;
+                return RunRequiredPattern(() => el.SetFocus(), 60);
 
             case "raise":
-                WindowDiscovery.ActivateWindow(entry.SourceWindow);
-                return;
+                if (!WindowDiscovery.ActivateWindow(entry.SourceWindow))
+                {
+                    throw new InvalidOperationException($"ACTIVATION_FAILED: Could not raise window {entry.SourceWindow.ToInt64()} to the foreground.");
+                }
+                return false;
 
             default:
                 throw new InvalidOperationException($"Unsupported secondary action '{action}'. Supported: Invoke, Toggle, Expand, Collapse, Select, Scroll Up/Down/Left/Right, Page Up/Down, Focus, Raise.");
         }
     }
 
-    private static void ScrollPatternAction(AutomationElement el, int idx, ScrollAmount horizontal, ScrollAmount vertical)
+    private static bool RunRequiredPattern(Action action, int settleMs)
+    {
+        var st = RunPatternWithTimeout(action, out Exception? err, PatternTimeoutMs);
+        if (st == PatternCallStatus.PendingTimeout)
+        {
+            return true; // pending!
+        }
+        if (st == PatternCallStatus.Failed && err != null)
+        {
+            throw err;
+        }
+        Thread.Sleep(settleMs);
+        return false;
+    }
+
+    private static bool ScrollPatternAction(AutomationElement el, int idx, ScrollAmount horizontal, ScrollAmount vertical)
     {
         if (el.TryGetCurrentPattern(ScrollPattern.Pattern, out object? obj) && obj is ScrollPattern sp)
         {
-            sp.Scroll(horizontal, vertical);
-            Thread.Sleep(100);
-            return;
+            return RunRequiredPattern(() => sp.Scroll(horizontal, vertical), 100);
         }
         throw new InvalidOperationException($"Element [{idx}] does not support Scroll.");
+    }
+
+    // Item 13 fix: isolate UIA pattern calls on a dedicated MTA worker thread so modal dialogs never freeze the helper!
+    private static PatternCallStatus RunPatternWithTimeout(Action action, out Exception? error, int timeoutMs = PatternTimeoutMs)
+    {
+        var tcs = new TaskCompletionSource<Exception?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var worker = new Thread(() =>
+        {
+            try
+            {
+                action();
+                tcs.TrySetResult(null);
+            }
+            catch (Exception ex)
+            {
+                tcs.TrySetResult(ex);
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "WinCuaUiaPattern"
+        };
+        worker.SetApartmentState(ApartmentState.MTA);
+        worker.Start();
+
+        if (!tcs.Task.Wait(timeoutMs))
+        {
+            error = null;
+            return PatternCallStatus.PendingTimeout;
+        }
+
+        error = tcs.Task.Result;
+        return error == null ? PatternCallStatus.Completed : PatternCallStatus.Failed;
+    }
+
+    private AutomationElement? FindActiveEditableElement(IntPtr rootWindow)
+    {
+        long winId = rootWindow.ToInt64();
+
+        // 1. Check currently focused UIA element if it belongs to this window and is editable
+        try
+        {
+            var focused = AutomationElement.FocusedElement;
+            if (focused != null && ElementBelongsToWindow(focused, rootWindow) && IsEditableElement(focused))
+            {
+                return focused;
+            }
+        }
+        catch { }
+
+        // 2. Check last clicked/targeted element in this window
+        if (_lastTargetElement.TryGetValue(winId, out var lastEl))
+        {
+            try
+            {
+                if (IsEditableElement(lastEl) && ElementBelongsToWindow(lastEl, rootWindow))
+                {
+                    return lastEl;
+                }
+            }
+            catch { }
+        }
+
+        // 3. Check cached tree for a focused editable element, or a single editable element in WPF windows
+        if (_elementCache.TryGetValue(winId, out var map))
+        {
+            AutomationElement? singleEdit = null;
+            int editCount = 0;
+            foreach (var kv in map)
+            {
+                var e = kv.Value;
+                if (e.ControlType is not ("Edit" or "Document")) continue;
+                try
+                {
+                    if (e.Element.Current.HasKeyboardFocus && IsEditableElement(e.Element))
+                    {
+                        return e.Element;
+                    }
+                    if (IsEditableElement(e.Element))
+                    {
+                        editCount++;
+                        singleEdit = e.Element;
+                    }
+                }
+                catch { }
+            }
+            if (editCount == 1 && singleEdit != null && IsHwndlessWpfWindow(rootWindow))
+            {
+                return singleEdit;
+            }
+        }
+
+        // 4. Live WPF fallback if CaptureTree wasn't called yet
+        if (IsHwndlessWpfWindow(rootWindow))
+        {
+            try
+            {
+                var root = AutomationElement.FromHandle(rootWindow);
+                if (root != null)
+                {
+                    var cond = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit);
+                    var edits = root.FindAll(TreeScope.Descendants, cond);
+                    AutomationElement? single = null;
+                    int count = 0;
+                    for (int i = 0; i < edits.Count; i++)
+                    {
+                        var el = edits[i];
+                        if (!IsEditableElement(el)) continue;
+                        if (el.Current.HasKeyboardFocus) return el;
+                        count++;
+                        single = el;
+                    }
+                    if (count == 1) return single;
+                }
+            }
+            catch { }
+        }
+
+        return null;
+    }
+
+    public static bool IsHwndlessWpfWindow(IntPtr hwnd)
+    {
+        string cls = NativeMethods.GetWindowClass(hwnd);
+        if (!cls.StartsWith("HwndWrapper[", StringComparison.OrdinalIgnoreCase)) return false;
+
+        bool hasChild = false;
+        NativeMethods.EnumChildWindows(hwnd, (_, _) =>
+        {
+            hasChild = true;
+            return false;
+        }, IntPtr.Zero);
+        return !hasChild;
+    }
+
+    private static bool IsEditableElement(AutomationElement el)
+    {
+        try
+        {
+            var ct = el.Current.ControlType;
+            if (ct == ControlType.Edit || ct == ControlType.Document) return true;
+            if (el.TryGetCurrentPattern(ValuePattern.Pattern, out object? vpObj) && vpObj is ValuePattern vp)
+            {
+                return !vp.Current.IsReadOnly;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private static bool ElementBelongsToWindow(AutomationElement el, IntPtr targetWindow)
+    {
+        try
+        {
+            NativeMethods.GetWindowThreadProcessId(targetWindow, out uint targetPid);
+            if (el.Current.ProcessId == (int)targetPid)
+            {
+                int nh = el.Current.NativeWindowHandle;
+                if (nh != 0)
+                {
+                    IntPtr h = new(nh);
+                    return h == targetWindow || NativeMethods.IsChild(targetWindow, h) ||
+                           NativeMethods.GetAncestor(h, NativeMethods.GA_ROOT) == targetWindow;
+                }
+                // HWND-less (e.g. WPF) element in same PID: walk up to root window
+                var cur = el;
+                for (int hops = 0; hops < 24 && cur != null; hops++)
+                {
+                    int curH = cur.Current.NativeWindowHandle;
+                    if (curH != 0)
+                    {
+                        IntPtr h = new(curH);
+                        return h == targetWindow || NativeMethods.IsChild(targetWindow, h) ||
+                               NativeMethods.GetAncestor(h, NativeMethods.GA_ROOT) == targetWindow;
+                    }
+                    cur = TreeWalker.ControlViewWalker.GetParent(cur);
+                }
+                return true;
+            }
+
+            // UWP / ApplicationFrameHost hosts child UIA trees in a child app process
+            IntPtr focusedHwnd = new(el.Current.NativeWindowHandle);
+            if (focusedHwnd != IntPtr.Zero)
+            {
+                IntPtr anc = NativeMethods.GetAncestor(focusedHwnd, NativeMethods.GA_ROOT);
+                if (anc == targetWindow) return true;
+            }
+            else
+            {
+                var cur = el;
+                for (int hops = 0; hops < 12 && cur != null; hops++)
+                {
+                    if (cur.Current.NativeWindowHandle == targetWindow.ToInt32()) return true;
+                    cur = TreeWalker.ControlViewWalker.GetParent(cur);
+                }
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private static IntPtr FindNearestNativeHwnd(AutomationElement el, IntPtr fallbackRoot)
+    {
+        try
+        {
+            AutomationElement? cur = el;
+            for (int hops = 0; hops < 12 && cur != null; hops++)
+            {
+                int nh = cur.Current.NativeWindowHandle;
+                if (nh != 0)
+                {
+                    IntPtr h = new(nh);
+                    if (h == fallbackRoot || NativeMethods.IsChild(fallbackRoot, h))
+                    {
+                        return h;
+                    }
+                }
+                cur = TreeWalker.ControlViewWalker.GetParent(cur);
+            }
+        }
+        catch { }
+        return fallbackRoot;
+    }
+
+    private static bool TryGetLiveVisibleBounds(AutomationElement el, out Rect bounds)
+    {
+        bounds = Rect.Empty;
+        try
+        {
+            if (el.Current.IsOffscreen) return false;
+            Rect r = el.Current.BoundingRectangle;
+            if (r.IsEmpty || double.IsInfinity(r.Width) || double.IsInfinity(r.Height) || r.Width <= 0 || r.Height <= 0)
+            {
+                return false;
+            }
+            bounds = r;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private static bool GetCachedBool(AutomationElement el, AutomationProperty prop)

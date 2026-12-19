@@ -7,31 +7,45 @@ internal static class SafetyGuard
 {
     private static readonly HashSet<string> BlockedProcesses = new(StringComparer.OrdinalIgnoreCase)
     {
-        // Terminals & shells
+        // Terminals, shells & script hosts (Item 12)
         "windowsterminal",
+        "wt",
         "openconsole",
         "cmd",
         "powershell",
+        "powershell_ise",
         "pwsh",
         "conhost",
+        "wsl",
+        "wslhost",
+        "bash",
+        "sh",
+        "zsh",
+        "git-bash",
         "mintty",
         "alacritty",
         "wezterm-gui",
         "kitty",
         "hyper",
         "tabby",
+        "wscript",
+        "cscript",
+        "mshta",
 
         // Windows lock, login, elevation, credential, security & registry tools
         "lockapp",
         "logonui",
         "consent",
         "credentialuibroker",
+        "cmdkey",
+        "runas",
         "sechealthui",
         "msascuil",
         "securityhealthsystray",
         "smartscreen",
         "mmc",
         "regedit",
+        "regedt32",
 
         // Password managers
         "1password",
@@ -47,6 +61,42 @@ internal static class SafetyGuard
         "enpass",
         "keeperpasswordmanager"
     };
+
+    // Item 12: Block console / terminal window classes regardless of process name (e.g. node.exe/python.exe console)
+    private static readonly HashSet<string> BlockedWindowClasses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "ConsoleWindowClass",
+        "CASCADIA_HOSTING_WINDOW_CLASS",
+        "mintty",
+        "PseudoConsoleWindow"
+    };
+
+    // Blocked friendly names / Store AUMID fragments for shells, terminals & registry tools
+    private static readonly string[] BlockedAppNameKeywords =
+    [
+        "command prompt",
+        "windows powershell",
+        "powershell",
+        "windows terminal",
+        "registry editor",
+        "git bash",
+        "ubuntu",
+        "debian",
+        "kali linux",
+        "windows subsystem for linux"
+    ];
+
+    private static readonly string[] BlockedStoreAumidFragments =
+    [
+        "windowsterminal",
+        "powershell",
+        "canonicalgrouplimited",
+        "debian",
+        "kalilinux",
+        "opensuse",
+        "suse",
+        "wsl"
+    ];
 
     private static readonly HashSet<string> BlockedKeyModifiers = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -105,6 +155,12 @@ internal static class SafetyGuard
         string title = NativeMethods.GetWindowTitle(hWnd);
         string className = NativeMethods.GetWindowClass(hWnd);
 
+        // Item 12: Block console / terminal window classes even if hosted by node.exe / python.exe / custom exe
+        if (BlockedWindowClasses.Contains(className))
+        {
+            return $"SAFETY_DENY: Automating console/terminal window class '{className}' (process '{procName}', window '{title}') is blocked by Windows Computer Use safety policy.";
+        }
+
         if (IsProcessBlocked(procName, title))
         {
             return $"SAFETY_DENY: Automating '{procName}' (window '{title}') is blocked by Windows Computer Use safety policy.";
@@ -157,6 +213,112 @@ internal static class SafetyGuard
         return false;
     }
 
+    public static bool IsAppDisplayNameBlocked(string? displayName)
+    {
+        if (string.IsNullOrWhiteSpace(displayName)) return false;
+        string trimmed = displayName.Trim();
+        if (IsProcessBlocked(trimmed)) return true;
+        foreach (string kw in BlockedAppNameKeywords)
+        {
+            if (trimmed.Contains(kw, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static bool IsStoreAumidBlocked(string aumid)
+    {
+        if (string.IsNullOrWhiteSpace(aumid)) return false;
+        foreach (string frag in BlockedStoreAumidFragments)
+        {
+            if (aumid.Contains(frag, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static (string TargetPath, string Arguments) ResolveShortcutTarget(string lnkPath)
+    {
+        try
+        {
+            Type? shellType = Type.GetTypeFromProgID("WScript.Shell");
+            if (shellType == null) return ("", "");
+            dynamic? shell = Activator.CreateInstance(shellType);
+            if (shell == null) return ("", "");
+            dynamic? shortcut = shell.CreateShortcut(lnkPath);
+            if (shortcut == null) return ("", "");
+
+            string rawTarget = shortcut.TargetPath as string ?? "";
+            string rawArgs = shortcut.Arguments as string ?? "";
+            string expanded = string.IsNullOrWhiteSpace(rawTarget)
+                ? ""
+                : Environment.ExpandEnvironmentVariables(rawTarget.Trim());
+            return (expanded, rawArgs.Trim());
+        }
+        catch
+        {
+            return ("", "");
+        }
+    }
+
+    public static bool IsShortcutTargetBlocked(string lnkPath, out string? reason)
+    {
+        reason = null;
+        string lnkName = Path.GetFileNameWithoutExtension(lnkPath);
+        if (IsAppDisplayNameBlocked(lnkName))
+        {
+            reason = $"Shortcut '{lnkName}' matches a blocked application name.";
+            return true;
+        }
+
+        var (targetPath, args) = ResolveShortcutTarget(lnkPath);
+        if (string.IsNullOrWhiteSpace(targetPath))
+        {
+            // Cannot verify target of shortcut — deny when launching explicitly or hide suspicious entries
+            return false;
+        }
+
+        string ext = Path.GetExtension(targetPath);
+        if (!ext.Equals(".exe", StringComparison.OrdinalIgnoreCase))
+        {
+            reason = $"Shortcut '{lnkName}' targets non-executable '{Path.GetFileName(targetPath)}'.";
+            return true;
+        }
+
+        string targetName = Path.GetFileNameWithoutExtension(targetPath);
+        if (IsProcessBlocked(targetName))
+        {
+            reason = $"Shortcut '{lnkName}' resolves to blocked process '{targetName}.exe'.";
+            return true;
+        }
+
+        // Also reject shortcuts whose arguments chain into a blocked shell/script host
+        if (!string.IsNullOrWhiteSpace(args))
+        {
+            string lowerArgs = args.ToLowerInvariant();
+            if (lowerArgs.Contains("cmd.exe") ||
+                lowerArgs.Contains("powershell") ||
+                lowerArgs.Contains("pwsh") ||
+                lowerArgs.Contains("wscript") ||
+                lowerArgs.Contains("cscript") ||
+                lowerArgs.Contains("mshta") ||
+                lowerArgs.Contains("regedit") ||
+                lowerArgs.Contains(".bat") ||
+                lowerArgs.Contains(".cmd") ||
+                lowerArgs.Contains(".ps1"))
+            {
+                reason = $"Shortcut '{lnkName}' passes shell/script arguments.";
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     public static void EnsureWindowAllowed(IntPtr hWnd)
     {
         EnsureDesktopUnlocked();
@@ -167,6 +329,7 @@ internal static class SafetyGuard
         }
     }
 
+    // Preliminary check on raw user appSpec before lookup
     public static void EnsureAppLaunchAllowed(string appSpec)
     {
         EnsureDesktopUnlocked();
@@ -175,10 +338,118 @@ internal static class SafetyGuard
             throw new ArgumentException("App identifier cannot be empty.");
         }
 
-        string fileName = Path.GetFileNameWithoutExtension(appSpec.Trim().Trim('"'));
+        string cleaned = appSpec.Trim().Trim('"');
+        if (IsAppDisplayNameBlocked(cleaned))
+        {
+            throw new InvalidOperationException($"SAFETY_DENY: Launching '{appSpec}' is blocked by Windows Computer Use safety policy.");
+        }
+
+        string fileName = Path.GetFileNameWithoutExtension(cleaned);
         if (IsProcessBlocked(fileName))
         {
             throw new InvalidOperationException($"SAFETY_DENY: Launching '{appSpec}' is blocked by Windows Computer Use safety policy.");
+        }
+
+        if (cleaned.StartsWith("shell:", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!cleaned.StartsWith("shell:AppsFolder\\", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException($"SAFETY_DENY: Shell URI '{appSpec}' is not allowed. Only shell:AppsFolder\\... Store apps are permitted.");
+            }
+            if (IsStoreAumidBlocked(cleaned))
+            {
+                throw new InvalidOperationException($"SAFETY_DENY: Launching Store app '{appSpec}' is blocked by Windows Computer Use safety policy.");
+            }
+            return;
+        }
+
+        // If caller explicitly passed a file path (exists or has path separator) or a known script/non-exe extension, block non-(.exe/.lnk) immediately!
+        string ext = Path.GetExtension(cleaned);
+        bool looksLikePath = cleaned.Contains('\\') || cleaned.Contains('/') || cleaned.Contains(':') || File.Exists(cleaned);
+        if (!string.IsNullOrEmpty(ext) &&
+            !cleaned.Contains('!') && // Store AUMIDs like Foo.Bar_hash!App have dots before '!'
+            !ext.Equals(".exe", StringComparison.OrdinalIgnoreCase) &&
+            !ext.Equals(".lnk", StringComparison.OrdinalIgnoreCase))
+        {
+            bool isBlockedScriptExt = ext.ToLowerInvariant() is
+                ".bat" or ".cmd" or ".ps1" or ".psm1" or ".vbs" or ".vbe" or ".js" or ".jse" or
+                ".wsf" or ".wsh" or ".hta" or ".msc" or ".reg" or ".scr" or ".pif" or ".com" or
+                ".msi" or ".sh" or ".py" or ".url";
+            if (looksLikePath || isBlockedScriptExt)
+            {
+                throw new InvalidOperationException(
+                    $"SAFETY_DENY: Launching '{appSpec}' (extension '{ext}') is blocked. Only .exe executables, verified .lnk shortcuts, and Microsoft Store apps are allowed.");
+            }
+        }
+    }
+
+    // Final strict validation on the resolved target right before process creation (Item 12)
+    public static void EnsureResolvedLaunchTargetAllowed(string resolvedTarget)
+    {
+        EnsureDesktopUnlocked();
+        if (string.IsNullOrWhiteSpace(resolvedTarget))
+        {
+            throw new ArgumentException("Resolved launch target cannot be empty.");
+        }
+
+        string cleaned = resolvedTarget.Trim().Trim('"');
+
+        // 1. Packaged Microsoft Store app via shell:AppsFolder\<AUMID>
+        if (cleaned.StartsWith("shell:AppsFolder\\", StringComparison.OrdinalIgnoreCase))
+        {
+            if (IsStoreAumidBlocked(cleaned))
+            {
+                throw new InvalidOperationException($"SAFETY_DENY: Launching Store app '{cleaned}' is blocked by Windows Computer Use safety policy.");
+            }
+            return;
+        }
+
+        // Reject any other shell: URI
+        if (cleaned.StartsWith("shell:", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException($"SAFETY_DENY: Shell URI '{cleaned}' is blocked by safety policy.");
+        }
+
+        // Reject URL schemes (http:, ms-settings:, etc. that ShellExecute would run)
+        if (cleaned.Contains("://", StringComparison.Ordinal) && !File.Exists(cleaned))
+        {
+            throw new InvalidOperationException($"SAFETY_DENY: Launching URL/protocol '{cleaned}' is blocked. Only .exe, verified .lnk, and Store apps are allowed.");
+        }
+
+        string ext = Path.GetExtension(cleaned);
+        if (ext.Equals(".lnk", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!File.Exists(cleaned))
+            {
+                throw new InvalidOperationException($"Shortcut file not found: '{cleaned}'.");
+            }
+
+            if (IsShortcutTargetBlocked(cleaned, out string? reason))
+            {
+                throw new InvalidOperationException($"SAFETY_DENY: {reason}");
+            }
+
+            var (targetPath, _) = ResolveShortcutTarget(cleaned);
+            if (string.IsNullOrWhiteSpace(targetPath))
+            {
+                throw new InvalidOperationException(
+                    $"SAFETY_DENY: Could not resolve executable target for shortcut '{cleaned}'. Launch the .exe or Store AUMID directly.");
+            }
+            // Recursively verify the resolved .exe target
+            EnsureResolvedLaunchTargetAllowed(targetPath);
+            return;
+        }
+
+        if (!ext.Equals(".exe", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException(
+                $"SAFETY_DENY: Launching '{cleaned}' is blocked. Only .exe applications, verified .lnk shortcuts, and Microsoft Store apps are allowed.");
+        }
+
+        string procName = Path.GetFileNameWithoutExtension(cleaned);
+        if (IsProcessBlocked(procName))
+        {
+            throw new InvalidOperationException($"SAFETY_DENY: Launching '{cleaned}' is blocked by Windows Computer Use safety policy.");
         }
     }
 

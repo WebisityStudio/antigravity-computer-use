@@ -7,7 +7,7 @@ import { PersistentJsRepl } from "./repl-runtime.mjs";
 
 const SERVER_INFO = {
   name: "antigravity-computer-use",
-  version: "1.0.0",
+  version: "1.1.0",
 };
 
 const SERVER_INSTRUCTIONS = [
@@ -16,6 +16,8 @@ const SERVER_INSTRUCTIONS = [
   "Do NOT call activate_window or pass { foreground: true } unless a target app (such as a sandboxed canvas/Electron surface) visibly ignores background input.",
   "Always stop immediately if `USER_CANCELLED` (Esc kill-switch), `DESKTOP_LOCKED`, or `PERMISSION_REQUIRED` is reported.",
 ].join(" ");
+
+const DEFAULT_REPL_TIMEOUT_MS = Number(process.env.AGY_CUA_REPL_TIMEOUT_MS) || 45000;
 
 const helper = new HelperClient();
 const axDiffer = new AxTreeDiffer();
@@ -28,7 +30,7 @@ const TOOLS = [
   {
     name: "cua_js",
     description:
-      "Execute JavaScript in a persistent Computer Use REPL with preloaded `cua` (high-level TinySky-style API), `sky` (low-level Window API), `repl.write(...)`, and `repl.emitImage(...)`. State persists across calls, top-level `await` is supported, and observation calls automatically return diffed accessibility trees and inline screenshots.",
+      "Execute JavaScript in a process-isolated, sandboxed Computer Use REPL with preloaded `cua` (high-level TinySky-style API), `sky` (low-level Window API), `repl.write(...)`, and `repl.emitImage(...)`. State persists across calls, top-level `await` is supported, and observation calls automatically return diffed accessibility trees and inline screenshots.",
     inputSchema: {
       type: "object",
       properties: {
@@ -48,13 +50,13 @@ const TOOLS = [
   {
     name: "cua_reset",
     description:
-      "Reset the persistent `cua_js` JavaScript session bindings and AX diff baselines without closing any open Windows apps.",
+      "Reset the persistent `cua_js` JavaScript session bindings and AX diff baselines without closing any open desktop apps.",
     inputSchema: { type: "object", properties: {} },
   },
   {
     name: "cua_turn_ended",
     description:
-      "Signal that the current Computer Use turn ended; hides the floating status overlay and resets the Esc cancellation latch.",
+      "Signal that the current Computer Use step ended; hides the floating status overlay and disarms the Esc hook (does not clear an active user Esc cancellation, which resets only at turn end via the Stop hook).",
     inputSchema: { type: "object", properties: {} },
   },
 
@@ -96,7 +98,7 @@ const TOOLS = [
   {
     name: "cua_get_window_state",
     description:
-      "Capture a window's screenshot(s) (works even when occluded, plus owned popups/dialogs) and/or its indexed Windows UI Automation accessibility tree (with token-saving diffing).",
+      "Capture a window's screenshot(s) (works even when occluded, plus owned popups/dialogs) and/or its indexed accessibility tree (with token-saving diffing).",
     inputSchema: {
       type: "object",
       properties: {
@@ -145,13 +147,15 @@ const TOOLS = [
   },
   {
     name: "cua_paste",
-    description: "Paste text or HTML into the currently focused control via the clipboard (Ctrl+V). Ideal for multiline or formatted text.",
+    description: "Paste text or HTML into the currently focused control via the clipboard (preserving prior clipboard text). Ideal for multiline or formatted text.",
     inputSchema: {
       type: "object",
       properties: {
         windowId: { type: "number" },
         text: { type: "string" },
         format: { type: "string", enum: ["text", "html"], description: "Default 'text'." },
+        foreground: { type: "boolean", description: "Default false (background). Set true only if app ignores background input." },
+        restore_focus: { type: "boolean", description: "When foreground=true, restore user focus afterward. Default true." },
       },
       required: ["windowId", "text"],
     },
@@ -184,6 +188,8 @@ const TOOLS = [
         scrollX: { type: "number", description: "Horizontal scroll delta. Default 0." },
         scrollY: { type: "number", description: "Vertical scroll delta (positive = down, negative = up). Default 360." },
         screenshotId: { type: "string" },
+        foreground: { type: "boolean", description: "Default false (background). Set true only if app ignores background input." },
+        restore_focus: { type: "boolean", description: "When foreground=true, restore user focus afterward. Default true." },
       },
       required: ["windowId"],
     },
@@ -201,19 +207,23 @@ const TOOLS = [
         to_y: { type: "number" },
         mouse_button: { type: "string", enum: ["left", "right", "middle"] },
         screenshotId: { type: "string" },
+        foreground: { type: "boolean", description: "Default false (background). Set true only if app ignores background input." },
+        restore_focus: { type: "boolean", description: "When foreground=true, restore user focus afterward. Default true." },
       },
       required: ["windowId", "from_x", "from_y", "to_x", "to_y"],
     },
   },
   {
     name: "cua_set_value",
-    description: "Replace the value of an editable UIA element by `element_index` (uses UIA ValuePattern, with Ctrl+A + typing fallback).",
+    description: "Replace the value of an editable element by `element_index` (uses UIA/AX ValuePattern, with Ctrl+A + replace fallback).",
     inputSchema: {
       type: "object",
       properties: {
         windowId: { type: "number" },
         element_index: { type: "number" },
         value: { type: "string" },
+        foreground: { type: "boolean", description: "Default false (background). Set true only if app ignores background input." },
+        restore_focus: { type: "boolean", description: "When foreground=true, restore user focus afterward. Default true." },
       },
       required: ["windowId", "element_index", "value"],
     },
@@ -221,7 +231,7 @@ const TOOLS = [
   {
     name: "cua_perform_action",
     description:
-      "Invoke a UIA secondary action on an indexed element: `Invoke`, `Toggle`, `Expand`, `Collapse`, `Select`, `Scroll Up`, `Scroll Down`, `Scroll Left`, `Scroll Right`, `Page Up`, `Page Down`, `Focus`, or `Raise`.",
+      "Invoke a secondary action on an indexed element: `Invoke`, `Toggle`, `Expand`, `Collapse`, `Select`, `Scroll Up`, `Scroll Down`, `Scroll Left`, `Scroll Right`, `Page Up`, `Page Down`, `Focus`, or `Raise`.",
     inputSchema: {
       type: "object",
       properties: {
@@ -234,10 +244,17 @@ const TOOLS = [
   },
 ];
 
-async function handleToolCall(name, args = {}) {
+async function handleToolCall(name, args = {}, signal = null) {
+  if (signal?.aborted) {
+    throw new Error("REQUEST_CANCELLED: Tool call was cancelled.");
+  }
+
   switch (name) {
     case "cua_js": {
-      const content = await repl.execute(args.code);
+      const content = await repl.execute(args.code, {
+        timeoutMs: DEFAULT_REPL_TIMEOUT_MS,
+        signal,
+      });
       return { content };
     }
 
@@ -248,23 +265,38 @@ async function handleToolCall(name, args = {}) {
     }
 
     case "cua_turn_ended": {
-      await helper.request("turn_ended", {});
-      return { content: [{ type: "text", text: "Computer Use turn ended; overlay hidden and cancellation state reset." }] };
+      const res = await helper.request("turn_ended", {}, { timeoutMs: 5000, signal });
+      return {
+        content: [
+          {
+            type: "text",
+            text: res?.cancelled
+              ? "Overlay hidden. Note: user Esc cancellation remains active until the turn ends."
+              : "Computer Use overlay hidden.",
+          },
+        ],
+      };
     }
 
     case "cua_list_windows": {
-      const windows = await sky.list_windows();
+      const windows = await engine.withCollector(null, () => sky.list_windows(), signal);
       return { content: [{ type: "text", text: JSON.stringify(windows, null, 2) }] };
     }
 
     case "cua_list_apps": {
-      const apps = await sky.list_apps();
+      const apps = await engine.withCollector(null, () => sky.list_apps(), signal);
       return { content: [{ type: "text", text: JSON.stringify(apps, null, 2) }] };
     }
 
     case "cua_launch_app": {
-      await sky.launch_app({ app: args.app, foreground: args.foreground });
-      const windows = await sky.list_windows();
+      const windows = await engine.withCollector(
+        null,
+        async () => {
+          await sky.launch_app({ app: args.app, foreground: args.foreground });
+          return await sky.list_windows();
+        },
+        signal
+      );
       return {
         content: [
           {
@@ -276,8 +308,21 @@ async function handleToolCall(name, args = {}) {
     }
 
     case "cua_activate_window": {
-      const res = await sky.activate_window({ windowId: args.windowId, force: args.force });
-      return { content: [{ type: "text", text: res?.background ? `Prepared window ${args.windowId} in background (pass force=true to bring to foreground).` : `Activated window ${args.windowId}.` }] };
+      const res = await engine.withCollector(
+        null,
+        () => sky.activate_window({ windowId: args.windowId, force: args.force }),
+        signal
+      );
+      return {
+        content: [
+          {
+            type: "text",
+            text: res?.background
+              ? `Prepared window ${args.windowId} in background (pass force=true to bring to foreground).`
+              : `Activated window ${args.windowId}.`,
+          },
+        ],
+      };
     }
 
     case "cua_get_window_state": {
@@ -286,75 +331,103 @@ async function handleToolCall(name, args = {}) {
       const disableDiffing = Boolean(args.disable_diffing);
       const collector = new OutputCollector();
 
-      await engine.withCollector(collector, async () => {
-        const state = await helper.request("get_window_state", {
-          windowId: args.windowId,
-          include_screenshot,
-          include_text,
-          max_width: args.max_width ?? 1024,
-          format: args.format ?? "jpeg",
-          quality: args.quality ?? 74,
-        });
-        const w = state.window;
-        collector.writeText(`Window [${w.id}] ${w.processName} | "${w.title}" (${w.bounds.width}x${w.bounds.height})`);
-        if (include_text && state.accessibility) {
-          collector.writeText(axDiffer.format(w.id, state.accessibility, { disableDiffing }));
-        }
-        if (include_screenshot && state.screenshots?.length) {
-          for (const s of state.screenshots) {
-            collector.writeText(
-              `Screenshot ${s.id} (windowId=${s.windowId}, zIndex=${s.zIndex}, size=${s.width}x${s.height}, origin=${s.originX},${s.originY})`
-            );
-            collector.emitImage(s.base64, s.mimeType || "image/png");
+      await engine.withCollector(
+        collector,
+        async () => {
+          const state = await helper.request(
+            "get_window_state",
+            {
+              windowId: args.windowId,
+              include_screenshot,
+              include_text,
+              max_width: args.max_width ?? 1024,
+              format: args.format ?? "jpeg",
+              quality: args.quality ?? 74,
+            },
+            { timeoutMs: 20000, signal }
+          );
+          const w = state.window;
+          collector.writeText(`Window [${w.id}] ${w.processName} | "${w.title}" (${w.bounds.width}x${w.bounds.height})`);
+          if (include_text && state.accessibility) {
+            collector.writeText(axDiffer.format(w.id, state.accessibility, { disableDiffing }));
           }
-        }
-      });
+          if (include_screenshot && state.screenshots?.length) {
+            for (const s of state.screenshots) {
+              const warnText = s.warning ? ` [WARNING: ${s.warning}]` : "";
+              collector.writeText(
+                `Screenshot ${s.id} (windowId=${s.windowId}, zIndex=${s.zIndex}, size=${s.width}x${s.height}, origin=${s.originX},${s.originY})${warnText}`
+              );
+              collector.emitImage(s.base64, s.mimeType || "image/png");
+            }
+          }
+        },
+        signal
+      );
 
       return { content: collector.items };
     }
 
     case "cua_click": {
-      const res = await sky.click(args);
+      const res = await engine.withCollector(null, () => sky.click(args), signal);
       return { content: [{ type: "text", text: `Clicked in window ${args.windowId} (${JSON.stringify(res)}).` }] };
     }
 
     case "cua_type_text": {
-      await sky.type_text(args);
-      return { content: [{ type: "text", text: `Typed ${String(args.text || "").length} characters into window ${args.windowId}.` }] };
+      const res = await engine.withCollector(null, () => sky.type_text(args), signal);
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Typed ${String(args.text || "").length} characters into window ${args.windowId} (${JSON.stringify(res)}).`,
+          },
+        ],
+      };
     }
 
     case "cua_paste": {
-      await sky.paste(args);
+      await engine.withCollector(null, () => sky.paste(args), signal);
       return { content: [{ type: "text", text: `Pasted ${String(args.text || "").length} characters into window ${args.windowId}.` }] };
     }
 
     case "cua_press_key": {
-      await sky.press_key(args);
+      await engine.withCollector(null, () => sky.press_key(args), signal);
       return { content: [{ type: "text", text: `Pressed '${args.key}' in window ${args.windowId}.` }] };
     }
 
     case "cua_scroll": {
-      await sky.scroll({
-        ...args,
-        scrollX: args.scrollX ?? 0,
-        scrollY: args.scrollY ?? 360,
-      });
-      return { content: [{ type: "text", text: `Scrolled in window ${args.windowId}.` }] };
+      const res = await engine.withCollector(
+        null,
+        () =>
+          sky.scroll({
+            ...args,
+            scrollX: args.scrollX ?? 0,
+            scrollY: args.scrollY ?? 360,
+          }),
+        signal
+      );
+      return { content: [{ type: "text", text: `Scrolled in window ${args.windowId} (${JSON.stringify(res)}).` }] };
     }
 
     case "cua_drag": {
-      await sky.drag(args);
+      await engine.withCollector(null, () => sky.drag(args), signal);
       return { content: [{ type: "text", text: `Dragged in window ${args.windowId}.` }] };
     }
 
     case "cua_set_value": {
-      const res = await sky.set_value(args);
+      const res = await engine.withCollector(null, () => sky.set_value(args), signal);
       return { content: [{ type: "text", text: `Set value on element [${args.element_index}] (${JSON.stringify(res)}).` }] };
     }
 
     case "cua_perform_action": {
-      await sky.perform_secondary_action(args);
-      return { content: [{ type: "text", text: `Performed '${args.action}' on element [${args.element_index}].` }] };
+      const res = await engine.withCollector(null, () => sky.perform_secondary_action(args), signal);
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Performed '${args.action}' on element [${args.element_index}] (${JSON.stringify(res)}).`,
+          },
+        ],
+      };
     }
 
     default:
@@ -378,26 +451,24 @@ function sendError(id, code, message) {
 
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 let requestChain = Promise.resolve();
+let activeRequest = null; // { id, abortController }
+const cancelledRequestIds = new Set();
+let shuttingDown = false;
 
-async function handleLine(line) {
-  if (!line.trim()) return;
-  let req;
-  try {
-    req = JSON.parse(line);
-  } catch (err) {
-    process.stderr.write(`[mcp-server] Invalid JSON: ${err.message}\n`);
-    return;
-  }
-
+async function handleQueuedRequest(req) {
   const { id, method, params } = req;
 
-  // Notifications have no id
-  if (id === undefined || id === null) {
-    if (method === "notifications/cancelled") {
-      await helper.request("turn_ended", {}, 1000).catch(() => {});
-    }
+  if (cancelledRequestIds.has(id)) {
+    cancelledRequestIds.delete(id);
+    sendResult(id, {
+      isError: true,
+      content: [{ type: "text", text: "Error: REQUEST_CANCELLED: Request was cancelled before execution." }],
+    });
     return;
   }
+
+  const abortController = new AbortController();
+  activeRequest = { id, abortController };
 
   try {
     switch (method) {
@@ -414,11 +485,6 @@ async function handleLine(line) {
         break;
       }
 
-      case "ping": {
-        sendResult(id, {});
-        break;
-      }
-
       case "tools/list": {
         sendResult(id, { tools: TOOLS });
         break;
@@ -428,12 +494,13 @@ async function handleLine(line) {
         const toolName = params?.name;
         const toolArgs = params?.arguments || {};
         try {
-          const result = await handleToolCall(toolName, toolArgs);
+          const result = await handleToolCall(toolName, toolArgs, abortController.signal);
           sendResult(id, result);
         } catch (err) {
+          const partial = Array.isArray(err?.partialContent) ? err.partialContent : [];
           sendResult(id, {
             isError: true,
-            content: [{ type: "text", text: `Error: ${err?.message || String(err)}` }],
+            content: [...partial, { type: "text", text: `Error: ${err?.message || String(err)}` }],
           });
         }
         break;
@@ -444,17 +511,63 @@ async function handleLine(line) {
     }
   } catch (err) {
     sendError(id, -32603, err?.message || String(err));
+  } finally {
+    if (activeRequest?.id === id) {
+      activeRequest = null;
+    }
   }
 }
 
+// Item 10 fix: handle ping, notifications/cancelled, and stdin close IMMEDIATELY outside requestChain!
 rl.on("line", (line) => {
-  requestChain = requestChain.then(() => handleLine(line)).catch((err) => {
+  if (!line.trim()) return;
+  let req;
+  try {
+    req = JSON.parse(line);
+  } catch (err) {
+    process.stderr.write(`[mcp-server] Invalid JSON: ${err.message}\n`);
+    return;
+  }
+
+  const { id, method, params } = req;
+
+  // Immediate out-of-band handling for notifications (never wait behind running tool calls!)
+  if (id === undefined || id === null) {
+    if (method === "notifications/cancelled") {
+      const targetId = params?.requestId;
+      if (targetId == null || (activeRequest && activeRequest.id === targetId)) {
+        if (activeRequest) {
+          activeRequest.abortController.abort();
+        }
+        repl.abortActive("REQUEST_CANCELLED: Cancelled by client notification.");
+      } else {
+        cancelledRequestIds.add(targetId);
+      }
+      // Item 11 fix: NEVER call turn_ended / clear Esc cancellation from notifications/cancelled!
+    }
+    return;
+  }
+
+  // Immediate out-of-band ping response (never blocked by a running cua_js or UIA call!)
+  if (method === "ping") {
+    sendResult(id, {});
+    return;
+  }
+
+  requestChain = requestChain.then(() => handleQueuedRequest(req)).catch((err) => {
     process.stderr.write(`[mcp-server] Unhandled error: ${err?.stack || err}\n`);
   });
 });
 
 async function shutdown() {
-  await requestChain.catch(() => {});
+  if (shuttingDown) return;
+  shuttingDown = true;
+
+  // Item 10 fix: immediately abort any running script/helper without blocking behind requestChain!
+  if (activeRequest) {
+    activeRequest.abortController.abort();
+  }
+  repl.dispose();
   await helper.close().catch(() => {});
   process.exit(0);
 }

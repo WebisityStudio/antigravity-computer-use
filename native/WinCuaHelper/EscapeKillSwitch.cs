@@ -13,6 +13,7 @@ internal sealed class EscapeKillSwitch : IDisposable
     public event Action? EscPressed;
 
     public bool IsCancelled => _cancelled;
+    public bool HookInstalled => _hookId != IntPtr.Zero;
 
     public EscapeKillSwitch()
     {
@@ -26,6 +27,12 @@ internal sealed class EscapeKillSwitch : IDisposable
         using ProcessModule? curMod = curProc.MainModule;
         IntPtr hMod = NativeMethods.GetModuleHandle(curMod?.ModuleName);
         _hookId = NativeMethods.SetWindowsHookEx(NativeMethods.WH_KEYBOARD_LL, _proc, hMod, 0);
+        if (_hookId == IntPtr.Zero)
+        {
+            int err = Marshal.GetLastWin32Error();
+            Console.Error.WriteLine($"[WinCuaHelper] WARNING: Failed to install Esc kill-switch keyboard hook (Win32 error {err}). Esc cancellation will be unavailable.");
+            Console.Error.Flush();
+        }
     }
 
     public void Arm()
@@ -36,6 +43,17 @@ internal sealed class EscapeKillSwitch : IDisposable
     public void Disarm()
     {
         _armed = false;
+    }
+
+    public void TriggerCancel()
+    {
+        _cancelled = true;
+        _armed = false;
+        try
+        {
+            EscPressed?.Invoke();
+        }
+        catch { }
     }
 
     public void ResetCancellation()

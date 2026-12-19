@@ -15,17 +15,27 @@ final class InputInjector {
         "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "9": 25, "7": 26, "8": 28, "0": 29,
 
         // Punctuation
-        "equal": 24, "=": 24, "plus": 24,
-        "minus": 27, "-": 27, "underscore": 27,
-        "bracketright": 30, "]": 30, "braceright": 30,
-        "bracketleft": 33, "[": 33, "braceleft": 33,
-        "apostrophe": 39, "'": 39, "quotedbl": 39,
-        "semicolon": 41, ";": 41, "colon": 41,
-        "backslash": 42, "\\": 42, "bar": 42,
-        "comma": 43, ",": 43, "less": 43,
-        "slash": 44, "/": 44, "question": 44,
-        "period": 47, ".": 47, "greater": 47,
-        "grave": 50, "`": 50, "asciitilde": 50,
+        "equal": 24, "=": 24, "plus": 24, "+": 24,
+        "minus": 27, "-": 27, "underscore": 27, "_": 27,
+        "bracketright": 30, "]": 30, "braceright": 30, "}": 30,
+        "bracketleft": 33, "[": 33, "braceleft": 33, "{": 33,
+        "apostrophe": 39, "'": 39, "quotedbl": 39, "\"": 39,
+        "semicolon": 41, ";": 41, "colon": 41, ":": 41,
+        "backslash": 42, "\\": 42, "bar": 42, "|": 42,
+        "comma": 43, ",": 43, "less": 43, "<": 43,
+        "slash": 44, "/": 44, "question": 44, "?": 44,
+        "period": 47, ".": 47, "greater": 47, ">": 47,
+        "grave": 50, "`": 50, "asciitilde": 50, "~": 50,
+        "exclam": 18, "!": 18,
+        "at": 19, "@": 19,
+        "numbersign": 20, "#": 20,
+        "dollar": 21, "$": 21,
+        "percent": 23, "%": 23,
+        "asciicircum": 22, "^": 22,
+        "ampersand": 26, "&": 26,
+        "asterisk": 28, "*": 28,
+        "parenleft": 25, "(": 25,
+        "parenright": 29, ")": 29,
 
         // Controls
         "return": 36, "enter": 36,
@@ -59,8 +69,22 @@ final class InputInjector {
         "kp_subtract": 78, "numpad_subtract": 78
     ]
 
+    private static let shiftedKeyTokens: Set<String> = [
+        "plus", "+", "underscore", "_", "braceright", "}", "braceleft", "{",
+        "quotedbl", "\"", "colon", ":", "bar", "|", "less", "<", "question", "?",
+        "greater", ">", "asciitilde", "~", "exclam", "!", "at", "@",
+        "numbersign", "#", "dollar", "$", "percent", "%", "asciicircum", "^",
+        "ampersand", "&", "asterisk", "*", "parenleft", "(", "parenright", ")"
+    ]
+
     init(killSwitch: EscapeKillSwitch) {
         self.killSwitch = killSwitch
+    }
+
+    private func ensureForegroundActivated(_ win: WindowDto) throws {
+        guard try WindowDiscovery.activateWindow(win) else {
+            throw CuaError("ACTIVATION_FAILED: Could not bring '\(win.processName)' (window \(win.id)) to the foreground. Refusing to send foreground input to another application.")
+        }
     }
 
     func clickAt(win: WindowDto, point: CGPoint, button: String = "left", clickCount: Int = 1, background: Bool = true, restoreFocus: Bool = true) throws {
@@ -68,7 +92,7 @@ final class InputInjector {
         try AxEngine.ensureAccessibilityPermission()
 
         let prevApp = (!background && restoreFocus) ? NSWorkspace.shared.frontmostApplication : nil
-        if !background { try WindowDiscovery.activateWindow(win) }
+        if !background { try ensureForegroundActivated(win) }
         defer { restorePreviousApp(prevApp, targetPid: win.pid) }
 
         let (downType, upType, cgButton) = try resolveMouseButton(button)
@@ -91,7 +115,7 @@ final class InputInjector {
         try AxEngine.ensureAccessibilityPermission()
 
         let prevApp = (!background && restoreFocus) ? NSWorkspace.shared.frontmostApplication : nil
-        if !background { try WindowDiscovery.activateWindow(win) }
+        if !background { try ensureForegroundActivated(win) }
         defer { restorePreviousApp(prevApp, targetPid: win.pid) }
 
         let (downType, upType, cgButton) = try resolveMouseButton(button)
@@ -101,21 +125,22 @@ final class InputInjector {
         postMouse(type: .mouseMoved, point: from, button: cgButton, clickState: 0, pid: targetPid)
         Thread.sleep(forTimeInterval: 0.02)
         postMouse(type: downType, point: from, button: cgButton, clickState: 1, pid: targetPid)
+        var currentPt = from
+        defer {
+            postMouse(type: upType, point: currentPt, button: cgButton, clickState: 1, pid: targetPid)
+        }
         Thread.sleep(forTimeInterval: 0.03)
 
         let steps = 14
         for i in 1...steps {
-            if killSwitch.isCancelled {
-                postMouse(type: upType, point: to, button: cgButton, clickState: 1, pid: targetPid)
-                try killSwitch.throwIfCancelled()
-            }
+            try killSwitch.throwIfCancelled()
             let t = CGFloat(i) / CGFloat(steps)
-            let pt = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
-            postMouse(type: dragType, point: pt, button: cgButton, clickState: 1, pid: targetPid)
+            currentPt = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
+            postMouse(type: dragType, point: currentPt, button: cgButton, clickState: 1, pid: targetPid)
             Thread.sleep(forTimeInterval: 0.012)
         }
 
-        postMouse(type: upType, point: to, button: cgButton, clickState: 1, pid: targetPid)
+        currentPt = to
         Thread.sleep(forTimeInterval: 0.08)
     }
 
@@ -124,7 +149,7 @@ final class InputInjector {
         try AxEngine.ensureAccessibilityPermission()
 
         let prevApp = (!background && restoreFocus) ? NSWorkspace.shared.frontmostApplication : nil
-        if !background { try WindowDiscovery.activateWindow(win) }
+        if !background { try ensureForegroundActivated(win) }
         defer { restorePreviousApp(prevApp, targetPid: win.pid) }
 
         postMouse(type: .mouseMoved, point: point, button: .left, clickState: 0, pid: background ? win.pid : nil)
@@ -151,7 +176,7 @@ final class InputInjector {
         try SafetyGuard.ensureKeyChordAllowed(keySpec)
 
         let prevApp = (!background && restoreFocus) ? NSWorkspace.shared.frontmostApplication : nil
-        if !background { try WindowDiscovery.activateWindow(win) }
+        if !background { try ensureForegroundActivated(win) }
         defer { restorePreviousApp(prevApp, targetPid: win.pid) }
 
         let tokens = keySpec
@@ -176,6 +201,9 @@ final class InputInjector {
                 guard let code = Self.keyCodeMap[tok] else {
                     throw CuaError("Unknown macOS key name '\(tok)'.")
                 }
+                if Self.shiftedKeyTokens.contains(tok) {
+                    flags.insert(.maskShift)
+                }
                 mainKey = code
             }
         }
@@ -199,25 +227,46 @@ final class InputInjector {
         Thread.sleep(forTimeInterval: 0.045)
     }
 
+    // Section E + Item 6 fix:
+    // - Verify foreground activation before typing AND before every chunk.
+    // - Chunk on Swift Character (grapheme cluster) boundaries so emojis / surrogate pairs are NEVER split!
     func typeText(win: WindowDto, text: String, background: Bool = true, restoreFocus: Bool = true) throws {
         try killSwitch.throwIfCancelled()
         try AxEngine.ensureAccessibilityPermission()
 
         let prevApp = (!background && restoreFocus) ? NSWorkspace.shared.frontmostApplication : nil
-        if !background { try WindowDiscovery.activateWindow(win) }
+        if !background { try ensureForegroundActivated(win) }
         defer { restorePreviousApp(prevApp, targetPid: win.pid) }
 
         if text.isEmpty { return }
         let src = CGEventSource(stateID: .hidSystemState)
-        let utf16 = Array(text.utf16)
-        let chunkSize = 20
+        let maxUtf16Units = 20
 
-        var idx = 0
-        while idx < utf16.count {
+        var chunks: [[UniChar]] = []
+        var current: [UniChar] = []
+        for ch in text {
+            let units = Array(ch.utf16)
+            if !current.isEmpty && current.count + units.count > maxUtf16Units {
+                chunks.append(current)
+                current = []
+            }
+            current.append(contentsOf: units)
+            if current.count >= maxUtf16Units {
+                chunks.append(current)
+                current = []
+            }
+        }
+        if !current.isEmpty {
+            chunks.append(current)
+        }
+
+        for (i, chunk) in chunks.enumerated() {
             try killSwitch.throwIfCancelled()
-            let end = min(idx + chunkSize, utf16.count)
-            var slice = Array(utf16[idx..<end])
+            if !background && NSWorkspace.shared.frontmostApplication?.processIdentifier != win.pid {
+                throw CuaError("ACTIVATION_LOST: Target app '\(win.processName)' lost foreground focus during typing. Stopping to avoid typing into another window.")
+            }
 
+            var slice = chunk
             if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
                let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
                 down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
@@ -227,8 +276,7 @@ final class InputInjector {
                 postEvent(down, pid: background ? win.pid : nil)
                 postEvent(up, pid: background ? win.pid : nil)
             }
-            idx = end
-            if idx < utf16.count { Thread.sleep(forTimeInterval: 0.008) }
+            if i + 1 < chunks.count { Thread.sleep(forTimeInterval: 0.008) }
         }
         Thread.sleep(forTimeInterval: 0.045)
     }
@@ -238,16 +286,28 @@ final class InputInjector {
         try AxEngine.ensureAccessibilityPermission()
 
         let prevApp = (!background && restoreFocus) ? NSWorkspace.shared.frontmostApplication : nil
-        if !background { try WindowDiscovery.activateWindow(win) }
+        if !background { try ensureForegroundActivated(win) }
         defer { restorePreviousApp(prevApp, targetPid: win.pid) }
 
+        var previousClipboardText: String?
         DispatchQueue.main.sync {
             let pb = NSPasteboard.general
+            previousClipboardText = pb.string(forType: .string)
             pb.clearContents()
             if format.lowercased() == "html", let htmlData = text.data(using: .utf8) {
                 pb.setData(htmlData, forType: .html)
             }
             pb.setString(text, forType: .string)
+        }
+
+        defer {
+            if let prior = previousClipboardText {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                    let pb = NSPasteboard.general
+                    pb.clearContents()
+                    pb.setString(prior, forType: .string)
+                }
+            }
         }
 
         Thread.sleep(forTimeInterval: 0.03)

@@ -97,16 +97,16 @@ Even outside Antigravity, you can point any MCP client (Claude Desktop, Cursor, 
 ## MCP Tools Included (`16` Total)
 
 ### Persistent JS REPL (Codex-style batching)
-- `cua_js` — Run JavaScript with preloaded `cua`, `sky`, `repl.write`, `repl.emitImage`, and `sleep`. Top-level `let`/`const`/`var` bindings persist across calls, and observation calls automatically emit diffed AX trees and compact JPEG screenshots.
+- `cua_js` — Run JavaScript in a process-isolated sandboxed worker (`node --permission --disallow-code-generation-from-strings`) with preloaded `cua`, `sky`, `repl.write`, `repl.emitImage`, and `sleep`. Top-level `let`/`const`/`var`/destructuring/`function`/`class` bindings persist across calls, and observation calls automatically emit diffed AX trees and compact JPEG screenshots.
 - `cua_reset` — Clear persistent JS bindings and AX diff baselines without closing apps.
-- `cua_turn_ended` — Dismiss the floating overlay and reset the `Esc` kill-switch latch (normally triggered automatically by Antigravity's `Stop` hook).
+- `cua_turn_ended` — Dismiss the floating overlay and disarm the hook (user `Esc` cancellation resets only at turn end via Antigravity's `Stop` hook).
 
 ### Discrete Atomic Tools
 `cua_list_windows`, `cua_list_apps`, `cua_launch_app`, `cua_activate_window`, `cua_get_window_state`, `cua_click`, `cua_type_text`, `cua_paste`, `cua_press_key`, `cua_scroll`, `cua_drag`, `cua_set_value`, `cua_perform_action`.
 
 ### Example `cua_js` Workflow
 ```js
-// 1. Find or launch, activate, bind, and inspect in ONE call
+// 1. Find or launch in background, bind, and inspect in ONE call
 let app = await cua.openApp("Calculator");
 
 // 2. Batch deterministic actions + re-observe in ONE call
@@ -124,7 +124,7 @@ await app.getAXStateAndScreenshot();
 - **Physical `Esc` Kill-Switch:** Pressing physical `Esc` at any time while Computer Use is active immediately cancels execution, flashes `"Computer Use cancelled"`, and blocks further input until the next turn. Agent-injected `Escape` keys do not trip the kill-switch.
 - **Floating Indicator Pill & Target Highlight:** Click-through translucent pill (`"Antigravity is using your computer · Esc to cancel"`) plus a subtle highlight frame around the active target window.
 - **Hard Native + Hook Denies:** Blocks automating terminals/shells (`WindowsTerminal`, `cmd`, `powershell`, `pwsh`, `Terminal`, `iTerm2`, `Warp`, `Ghostty`), password managers (`1Password`, `Bitwarden`, `KeePassXC`, `Keychain Access`, `Passwords`), UAC/Security/auth prompts, Windows Run dialog, Registry Editor, `Win`/`Meta`/`Super` shortcuts (Windows), and Spotlight/Force Quit/Lock Screen shortcuts (macOS).
-- **Sandboxed JS REPL:** `cua_js` runs inside a restricted `node:vm` context without `process`, `require`, `fs`, `child_process`, or network globals.
+- **Sandboxed JS REPL:** `cua_js` runs in a separate Node worker process launched with `--permission --disallow-code-generation-from-strings --allow-fs-read=<serverDir>` — blocking `Function(...)` escapes, `child_process`, filesystem writes, filesystem reads outside the server directory, worker threads, and native addons at the Node runtime boundary, and allowing instant termination (`SIGKILL`) on timeout or cancellation.
 - **4-Tier Confirmation Policy:** Bundled in `plugin/skills/computer-use/docs/confirmations.md`.
 
 ### Environment Variables

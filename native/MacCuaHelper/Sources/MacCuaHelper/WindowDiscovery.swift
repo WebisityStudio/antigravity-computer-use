@@ -45,7 +45,9 @@ final class WindowDiscovery {
     static func listWindows(includeBlocked: Bool = false) throws -> [WindowDto] {
         try SafetyGuard.ensureDesktopUnlocked()
 
-        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        // Section E fix: include minimized/offscreen app windows and regular-app popups/menus;
+        // use uniquingKeysWith so duplicate PIDs (e.g. -1) never crash!
+        let options: CGWindowListOption = [.excludeDesktopElements]
         guard let rawList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
             return []
         }
@@ -53,15 +55,28 @@ final class WindowDiscovery {
         let selfPid = ProcessInfo.processInfo.processIdentifier
         let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
         let runningByPid = Dictionary(
-            uniqueKeysWithValues: NSWorkspace.shared.runningApplications.map { ($0.processIdentifier, $0) }
+            NSWorkspace.shared.runningApplications.map { ($0.processIdentifier, $0) },
+            uniquingKeysWith: { first, _ in first }
         )
         let primaryScale = NSScreen.main?.backingScaleFactor ?? 2.0
 
         var results: [WindowDto] = []
         for info in rawList {
-            guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0 else { continue }
-            guard let pidNum = info[kCGWindowOwnerPID as String] as? Int32 else { continue }
+            guard let layer = info[kCGWindowLayer as String] as? Int else { continue }
+            guard let pidNum = info[kCGWindowOwnerPID as String] as? Int32, pidNum > 0 else { continue }
             if pidNum == selfPid { continue }
+
+            let isOnscreen = (info[kCGWindowIsOnscreen as String] as? Bool) ?? false
+            let alpha = (info[kCGWindowAlpha as String] as? Double) ?? 1.0
+            let appObj = runningByPid[pidNum]
+            let isRegularApp = appObj?.activationPolicy == .regular
+
+            // Accept standard layer-0 windows (including minimized/offscreen windows of regular apps),
+            // plus on-screen popup/sheet/menu layers (1..101) belonging to regular apps.
+            let isNormalLayer = layer == 0
+            let isPopupOrMenuLayer = layer > 0 && layer <= 101 && isOnscreen && isRegularApp
+            if !isNormalLayer && !isPopupOrMenuLayer { continue }
+            if alpha <= 0.01 { continue }
 
             guard let widNum = info[kCGWindowNumber as String] as? Int64 else { continue }
             let ownerName = (info[kCGWindowOwnerName as String] as? String) ?? ""
@@ -74,7 +89,9 @@ final class WindowDiscovery {
             if rect.width < 30 || rect.height < 30 { continue }
 
             let title = (info[kCGWindowName as String] as? String) ?? ""
-            let appObj = runningByPid[pidNum]
+            // Skip invisible background helper windows that are neither on-screen nor titled
+            if !isOnscreen && (!isRegularApp || title.isEmpty) { continue }
+
             let bundleId = appObj?.bundleIdentifier
             let appId = appObj?.bundleURL?.path ?? bundleId ?? ownerName
 
@@ -95,8 +112,8 @@ final class WindowDiscovery {
                     width: Int(rect.width.rounded()),
                     height: Int(rect.height.rounded())
                 ),
-                isMinimized: false,
-                isForeground: pidNum == frontPid,
+                isMinimized: !isOnscreen,
+                isForeground: pidNum == frontPid && isOnscreen,
                 dpiScale: Double(primaryScale)
             )
             results.append(dto)
@@ -149,11 +166,25 @@ final class WindowDiscovery {
         let trimmed = appSpec.trimmingCharacters(in: .whitespacesAndNewlines)
         let bgFlags = background ? ["-g"] : []
 
-        // 1. Direct .app path
-        if FileManager.default.fileExists(atPath: trimmed) {
+        // 1. Direct .app bundle path ONLY (Section E fix: never open arbitrary files like .command scripts!)
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: trimmed, isDirectory: &isDir) {
+            guard isDir.boolValue && trimmed.lowercased().hasSuffix(".app") else {
+                throw CuaError("SAFETY_DENY: Launching '\(trimmed)' is blocked. Only .app bundles, bundle IDs, and installed app names can be launched.")
+            }
+            let bundleId = Bundle(path: trimmed)?.bundleIdentifier
+            let appName = URL(fileURLWithPath: trimmed).deletingPathExtension().lastPathComponent
+            if SafetyGuard.isProcessBlocked(processName: appName, bundleId: bundleId) {
+                throw CuaError("SAFETY_DENY: Launching '\(trimmed)' is blocked by Computer Use safety policy.")
+            }
             try runOpen(args: bgFlags + [trimmed])
             Thread.sleep(forTimeInterval: 0.35)
             return
+        }
+
+        // Reject path-like specs that do not end in .app
+        if trimmed.contains("/") && !trimmed.lowercased().hasSuffix(".app") {
+            throw CuaError("SAFETY_DENY: Path '\(trimmed)' is not a .app bundle.")
         }
 
         // 2. Bundle identifier match
@@ -191,6 +222,7 @@ final class WindowDiscovery {
         Thread.sleep(forTimeInterval: 0.35)
     }
 
+    // Section E / Item 6 fix: return whether the target app IS NOW actually frontmost!
     @discardableResult
     static func activateWindow(_ win: WindowDto) throws -> Bool {
         try SafetyGuard.ensureWindowAllowed(win)
@@ -214,10 +246,12 @@ final class WindowDiscovery {
             if NSWorkspace.shared.frontmostApplication?.processIdentifier == win.pid { break }
             Thread.sleep(forTimeInterval: 0.015)
         }
-        if wasInactive {
+        var isFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == win.pid
+        if isFront && wasInactive {
             Thread.sleep(forTimeInterval: 0.05)
+            isFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == win.pid
         }
-        return wasInactive
+        return isFront
     }
 
     private static func runOpen(args: [String]) throws {
