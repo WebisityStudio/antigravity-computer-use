@@ -52,7 +52,7 @@ interface AppHandle {
   readonly window: WindowInfo;
   readonly windowId: number;
 
-  activate(): Promise<WindowInfo>;
+  activate(opts?: { force?: boolean; foreground?: boolean }): Promise<WindowInfo>;
   getAXState(opts?: { disableDiffing?: boolean; emit?: boolean }): Promise<string>;
   getScreenshot(opts?: { maxWidth?: number; format?: "jpeg" | "png"; quality?: number; emit?: boolean }): Promise<ScreenshotRegion[]>;
   getAXStateAndScreenshot(opts?: {
@@ -70,26 +70,26 @@ interface AppHandle {
 
   click(
     target: number | Vec2,
-    opts?: { mouseButton?: "left" | "right" | "middle"; clickCount?: number; screenshotId?: string }
-  ): Promise<{ ok: true; screenX: number; screenY: number }>;
+    opts?: { mouseButton?: "left" | "right" | "middle"; clickCount?: number; screenshotId?: string; foreground?: boolean; restoreFocus?: boolean }
+  ): Promise<{ ok: true; screenX?: number; screenY?: number; mode?: string; background?: boolean }>;
 
   drag(
     from: Vec2,
     to: Vec2,
-    opts?: { mouseButton?: "left" | "right" | "middle"; screenshotId?: string }
-  ): Promise<{ ok: true }>;
+    opts?: { mouseButton?: "left" | "right" | "middle"; screenshotId?: string; foreground?: boolean; restoreFocus?: boolean }
+  ): Promise<{ ok: true; background?: boolean }>;
 
   scroll(
     target: number | Vec2,
     direction: "up" | "down" | "left" | "right" | "u" | "d" | "l" | "r",
-    amount?: number | { pixels?: number; pages?: number; screenshotId?: string }
-  ): Promise<{ ok: true }>;
+    amount?: number | { pixels?: number; pages?: number; screenshotId?: string; foreground?: boolean; restoreFocus?: boolean }
+  ): Promise<{ ok: true; background?: boolean }>;
 
-  typeText(text: string): Promise<{ ok: true }>;
-  paste(text: string, opts?: { format?: "text" | "html" }): Promise<{ ok: true }>;
-  pressKey(key: string): Promise<{ ok: true }>;
-  setValue(elementIndex: number, value: string): Promise<{ ok: true; usedPattern: boolean }>;
-  performSecondaryAction(elementIndex: number, action: string): Promise<{ ok: true }>;
+  typeText(text: string, opts?: { foreground?: boolean; restoreFocus?: boolean }): Promise<{ ok: true; background?: boolean }>;
+  paste(text: string, opts?: { format?: "text" | "html"; foreground?: boolean; restoreFocus?: boolean }): Promise<{ ok: true; background?: boolean }>;
+  pressKey(key: string, opts?: { foreground?: boolean; restoreFocus?: boolean }): Promise<{ ok: true; background?: boolean }>;
+  setValue(elementIndex: number, value: string, opts?: { foreground?: boolean; restoreFocus?: boolean }): Promise<{ ok: true; usedPattern: boolean; background?: boolean }>;
+  performSecondaryAction(elementIndex: number, action: string): Promise<{ ok: true; background?: boolean }>;
 }
 
 declare const cua: {
@@ -99,7 +99,7 @@ declare const cua: {
   launchApp(app: string | { app: string }): Promise<WindowInfo[]>;
   openApp(
     nameOrSpec: string,
-    opts?: { activate?: boolean; maxWaitMs?: number; screenshot?: boolean; autoScreenshot?: boolean; maxWidth?: number }
+    opts?: { foreground?: boolean; activate?: boolean; maxWaitMs?: number; screenshot?: boolean; autoScreenshot?: boolean; maxWidth?: number }
   ): Promise<AppHandle>;
   getApp(
     target: { windowId: number } | number | string,

@@ -1,7 +1,9 @@
 # Computer Use Operational Guidance (Windows & macOS)
 
-## 1. Target Selection
-- Never guess or fabricate a `windowId`. Use `let app = await cua.openApp("AppName")` to find/launch+bind in one step, or inspect `cua.getState()` / `cua.listWindows()`.
+## 1. Background-First Target Selection
+- **All observations and default actions run in the background** without stealing foreground focus or moving the user's mouse.
+- Never guess or fabricate a `windowId`. Use `let app = await cua.openApp("AppName")` to find/launch in background and bind in one step, or inspect `cua.getState()` / `cua.listWindows()`.
+- Do **not** call `app.activate({ force: true })` or pass `{ foreground: true }` unless a sandboxed Electron/Direct3D canvas visibly ignores background input. When `{ foreground: true }` is used, the helper automatically restores the user's cursor and active window afterward (`restoreFocus: true` by default).
 - If multiple windows match an app name, disambiguate explicitly using `{ windowId }`.
 
 ## 2. Observe → Act → Refresh Loop
