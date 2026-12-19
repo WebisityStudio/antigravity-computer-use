@@ -128,10 +128,15 @@ final class MacCuaHost {
             try killSwitch.throwIfCancelled()
             let wid = try reqWindowId(params)
             let win = try WindowDiscovery.getWindow(windowId: wid)
+            let forceForeground = ((params["force"] as? Bool) ?? false) || !isBackgroundCall(params)
             killSwitch.arm()
+            if !forceForeground {
+                overlay.showActive(detail: "Preparing \(win.processName) in background", targetBounds: win.bounds, isBackground: true, targetIsForeground: win.isForeground)
+                return ["ok": true, "background": true, "note": "Kept window in background to avoid stealing focus. Pass force=true only if foreground activation is explicitly required."]
+            }
             overlay.showActive(detail: "Activating \(win.processName)", targetBounds: win.bounds, isBackground: false, targetIsForeground: true)
             try WindowDiscovery.activateWindow(win)
-            return ["ok": true]
+            return ["ok": true, "background": false]
 
         case "get_window_state":
             try killSwitch.throwIfCancelled()

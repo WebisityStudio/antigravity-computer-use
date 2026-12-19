@@ -330,28 +330,44 @@ internal static class WindowDiscovery
             };
         }
 
-        Process.Start(psi);
+        var launchedProc = Process.Start(psi);
+        int launchedPid = 0;
+        try { launchedPid = launchedProc?.Id ?? 0; } catch { }
 
         if (background && prevForeground != IntPtr.Zero && existingHwnds != null)
         {
-            // Keep the user's active window in front even if a newly launched UWP/Electron app steals focus twice during startup
-            bool pushedOnce = false;
-            int quietTicksAfterPush = 0;
-            for (int i = 0; i < 24; i++)
+            // Fast initial check (~350ms), then continue guarding in the background for up to 5s
+            // so slow-starting .NET / WebView2 / Electron / UWP apps cannot pop over Antigravity
+            // when their main window finally appears.
+            var snapshotExisting = existingHwnds;
+            IntPtr savedFg = prevForeground;
+            _ = Task.Run(() =>
             {
-                Thread.Sleep(80);
-                IntPtr curFg = NativeMethods.GetForegroundWindow();
-                if (curFg != IntPtr.Zero && curFg != prevForeground && !existingHwnds.Contains(curFg.ToInt64()))
+                var demoted = new HashSet<long>();
+                var deadline = DateTime.UtcNow.AddSeconds(5.5);
+                while (DateTime.UtcNow < deadline)
                 {
-                    SendWindowToBackground(curFg, prevForeground);
-                    pushedOnce = true;
-                    quietTicksAfterPush = 0;
+                    Thread.Sleep(70);
+                    IntPtr curFg = NativeMethods.GetForegroundWindow();
+                    if (curFg == IntPtr.Zero || curFg == savedFg) continue;
+                    long id = curFg.ToInt64();
+                    if (snapshotExisting.Contains(id) || demoted.Contains(id)) continue;
+
+                    NativeMethods.GetWindowThreadProcessId(curFg, out uint curPid);
+                    string procName = SafetyGuard.GetProcessNameSafe((int)curPid);
+                    bool matchesLaunched =
+                        (launchedPid > 0 && curPid == (uint)launchedPid) ||
+                        procName.Equals(Path.GetFileNameWithoutExtension(resolved), StringComparison.OrdinalIgnoreCase) ||
+                        procName.Equals("ApplicationFrameHost", StringComparison.OrdinalIgnoreCase);
+
+                    if (matchesLaunched || demoted.Count == 0)
+                    {
+                        SendWindowToBackground(curFg, savedFg);
+                        demoted.Add(id);
+                    }
                 }
-                else if (pushedOnce && ++quietTicksAfterPush >= 4)
-                {
-                    break;
-                }
-            }
+            });
+            Thread.Sleep(350);
         }
         else
         {

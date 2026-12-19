@@ -83,11 +83,12 @@ const TOOLS = [
   },
   {
     name: "cua_activate_window",
-    description: "Restore (if minimized) and bring a target Windows window to the foreground.",
+    description: "Ensure a window is renderable in background (default), or bring it to the foreground only when `force: true` is passed.",
     inputSchema: {
       type: "object",
       properties: {
         windowId: { type: "number", description: "Numeric windowId returned by cua_list_windows or cua_list_apps." },
+        force: { type: "boolean", description: "Set true to actually bring the window to the foreground. Default false (background-safe)." },
       },
       required: ["windowId"],
     },
@@ -275,8 +276,8 @@ async function handleToolCall(name, args = {}) {
     }
 
     case "cua_activate_window": {
-      await sky.activate_window({ windowId: args.windowId });
-      return { content: [{ type: "text", text: `Activated window ${args.windowId}.` }] };
+      const res = await sky.activate_window({ windowId: args.windowId, force: args.force });
+      return { content: [{ type: "text", text: res?.background ? `Prepared window ${args.windowId} in background (pass force=true to bring to foreground).` : `Activated window ${args.windowId}.` }] };
     }
 
     case "cua_get_window_state": {

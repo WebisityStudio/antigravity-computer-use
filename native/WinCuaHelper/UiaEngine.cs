@@ -479,50 +479,58 @@ internal sealed class UiaEngine
         var entry = GetIndexedElement(windowId, elementIndex);
         SafetyGuard.EnsureWindowAllowed(entry.SourceWindow);
 
-        var el = entry.Element;
-        try
+        // Try element itself, then up to 2 ancestor controls (e.g. Text span inside a WebView2/WPF Button)
+        AutomationElement? candidate = entry.Element;
+        for (int hop = 0; hop < 3 && candidate != null; hop++)
         {
-            if (el.TryGetCurrentPattern(InvokePattern.Pattern, out object? invObj) && invObj is InvokePattern inv)
+            try
             {
-                inv.Invoke();
-                Thread.Sleep(60);
-                methodUsed = "uia:Invoke";
-                return true;
-            }
-            if (el.TryGetCurrentPattern(TogglePattern.Pattern, out object? togObj) && togObj is TogglePattern tog)
-            {
-                tog.Toggle();
-                Thread.Sleep(60);
-                methodUsed = "uia:Toggle";
-                return true;
-            }
-            if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out object? selObj) && selObj is SelectionItemPattern sel)
-            {
-                sel.Select();
-                Thread.Sleep(60);
-                methodUsed = "uia:Select";
-                return true;
-            }
-            if (el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out object? expObj) && expObj is ExpandCollapsePattern exp)
-            {
-                var st = exp.Current.ExpandCollapseState;
-                if (st == ExpandCollapseState.Collapsed)
+                if (candidate.TryGetCurrentPattern(InvokePattern.Pattern, out object? invObj) && invObj is InvokePattern inv)
                 {
-                    exp.Expand();
-                    Thread.Sleep(80);
-                    methodUsed = "uia:Expand";
+                    inv.Invoke();
+                    Thread.Sleep(60);
+                    methodUsed = hop == 0 ? "uia:Invoke" : "uia:ParentInvoke";
                     return true;
                 }
-                if (st == ExpandCollapseState.Expanded)
+                if (candidate.TryGetCurrentPattern(TogglePattern.Pattern, out object? togObj) && togObj is TogglePattern tog)
                 {
-                    exp.Collapse();
-                    Thread.Sleep(80);
-                    methodUsed = "uia:Collapse";
+                    tog.Toggle();
+                    Thread.Sleep(60);
+                    methodUsed = hop == 0 ? "uia:Toggle" : "uia:ParentToggle";
                     return true;
                 }
+                if (candidate.TryGetCurrentPattern(SelectionItemPattern.Pattern, out object? selObj) && selObj is SelectionItemPattern sel)
+                {
+                    sel.Select();
+                    Thread.Sleep(60);
+                    methodUsed = hop == 0 ? "uia:Select" : "uia:ParentSelect";
+                    return true;
+                }
+                if (candidate.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out object? expObj) && expObj is ExpandCollapsePattern exp)
+                {
+                    var st = exp.Current.ExpandCollapseState;
+                    if (st == ExpandCollapseState.Collapsed)
+                    {
+                        exp.Expand();
+                        Thread.Sleep(80);
+                        methodUsed = "uia:Expand";
+                        return true;
+                    }
+                    if (st == ExpandCollapseState.Expanded)
+                    {
+                        exp.Collapse();
+                        Thread.Sleep(80);
+                        methodUsed = "uia:Collapse";
+                        return true;
+                    }
+                }
+                candidate = TreeWalker.ControlViewWalker.GetParent(candidate);
+            }
+            catch
+            {
+                break;
             }
         }
-        catch { }
 
         return false;
     }

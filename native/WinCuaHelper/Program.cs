@@ -181,10 +181,18 @@ internal static class Program
                 killSwitch.ThrowIfCancelled();
                 long windowId = GetRequiredWindowId(p);
                 IntPtr hwnd = new(windowId);
+                bool forceForeground = GetBool(p, "force", defaultValue: false) || !IsBackgroundCall(p);
                 killSwitch.Arm();
+                if (!forceForeground)
+                {
+                    // Stay strictly non-disruptive in background mode: only unminimize behind active windows if minimized
+                    overlay.ShowActive($"Preparing {ShortTitle(hwnd)} in background", hwnd, isBackground: true);
+                    WindowDiscovery.EnsureRenderableInBackground(hwnd);
+                    return new { ok = true, background = true, note = "Kept window in background to avoid stealing focus. Pass force=true only if foreground activation is explicitly required." };
+                }
                 overlay.ShowActive($"Activating {ShortTitle(hwnd)}", hwnd, isBackground: false);
                 WindowDiscovery.ActivateWindow(hwnd);
-                return new { ok = true };
+                return new { ok = true, background = false };
             }
 
             case "get_window_state":

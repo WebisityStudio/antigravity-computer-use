@@ -120,7 +120,12 @@ export class ComputerUseEngine {
 
       async activate_window(input) {
         const windowId = extractWindowId(input?.window ?? input);
-        return await self.helper.request("activate_window", { windowId });
+        return await self.helper.request("activate_window", {
+          windowId,
+          force: input?.force,
+          foreground: input?.foreground,
+          background: input?.background,
+        });
       },
 
       async get_window_state(input) {
@@ -266,8 +271,8 @@ export class ComputerUseEngine {
           return currentWindow.id;
         },
 
-        async activate() {
-          await sky.activate_window({ window: currentWindow });
+        async activate(options = {}) {
+          await sky.activate_window({ window: currentWindow, force: options.force, foreground: options.foreground });
           currentWindow = await sky.get_window({ id: currentWindow.id });
           return currentWindow;
         },
