@@ -144,13 +144,14 @@ final class WindowDiscovery {
         }
     }
 
-    static func launchApp(_ appSpec: String) throws {
+    static func launchApp(_ appSpec: String, background: Bool = true) throws {
         try SafetyGuard.ensureAppLaunchAllowed(appSpec)
         let trimmed = appSpec.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bgFlags = background ? ["-g"] : []
 
         // 1. Direct .app path
         if FileManager.default.fileExists(atPath: trimmed) {
-            try runOpen(args: [trimmed])
+            try runOpen(args: bgFlags + [trimmed])
             Thread.sleep(forTimeInterval: 0.35)
             return
         }
@@ -158,7 +159,7 @@ final class WindowDiscovery {
         // 2. Bundle identifier match
         if let bundleUrl = NSWorkspace.shared.urlForApplication(withBundleIdentifier: trimmed) {
             try SafetyGuard.ensureAppLaunchAllowed(bundleUrl.path)
-            try runOpen(args: [bundleUrl.path])
+            try runOpen(args: bgFlags + [bundleUrl.path])
             Thread.sleep(forTimeInterval: 0.35)
             return
         }
@@ -170,7 +171,7 @@ final class WindowDiscovery {
             ($0.bundleId?.caseInsensitiveCompare(trimmed) == .orderedSame)
         }) {
             try SafetyGuard.ensureAppLaunchAllowed(exact.path)
-            try runOpen(args: [exact.path])
+            try runOpen(args: bgFlags + [exact.path])
             Thread.sleep(forTimeInterval: 0.35)
             return
         }
@@ -180,13 +181,13 @@ final class WindowDiscovery {
             ($0.bundleId?.localizedCaseInsensitiveContains(trimmed) ?? false)
         }) {
             try SafetyGuard.ensureAppLaunchAllowed(partial.path)
-            try runOpen(args: [partial.path])
+            try runOpen(args: bgFlags + [partial.path])
             Thread.sleep(forTimeInterval: 0.35)
             return
         }
 
-        // 4. Fallback to `/usr/bin/open -a <name>`
-        try runOpen(args: ["-a", trimmed])
+        // 4. Fallback to `/usr/bin/open [-g] -a <name>`
+        try runOpen(args: bgFlags + ["-a", trimmed])
         Thread.sleep(forTimeInterval: 0.35)
     }
 

@@ -473,6 +473,130 @@ internal sealed class UiaEngine
         return (cx, cy, entry.SourceWindow);
     }
 
+    public bool TryBackgroundClickElement(long windowId, int elementIndex, out string methodUsed)
+    {
+        methodUsed = "";
+        var entry = GetIndexedElement(windowId, elementIndex);
+        SafetyGuard.EnsureWindowAllowed(entry.SourceWindow);
+
+        var el = entry.Element;
+        try
+        {
+            if (el.TryGetCurrentPattern(InvokePattern.Pattern, out object? invObj) && invObj is InvokePattern inv)
+            {
+                inv.Invoke();
+                Thread.Sleep(60);
+                methodUsed = "uia:Invoke";
+                return true;
+            }
+            if (el.TryGetCurrentPattern(TogglePattern.Pattern, out object? togObj) && togObj is TogglePattern tog)
+            {
+                tog.Toggle();
+                Thread.Sleep(60);
+                methodUsed = "uia:Toggle";
+                return true;
+            }
+            if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out object? selObj) && selObj is SelectionItemPattern sel)
+            {
+                sel.Select();
+                Thread.Sleep(60);
+                methodUsed = "uia:Select";
+                return true;
+            }
+            if (el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out object? expObj) && expObj is ExpandCollapsePattern exp)
+            {
+                var st = exp.Current.ExpandCollapseState;
+                if (st == ExpandCollapseState.Collapsed)
+                {
+                    exp.Expand();
+                    Thread.Sleep(80);
+                    methodUsed = "uia:Expand";
+                    return true;
+                }
+                if (st == ExpandCollapseState.Expanded)
+                {
+                    exp.Collapse();
+                    Thread.Sleep(80);
+                    methodUsed = "uia:Collapse";
+                    return true;
+                }
+            }
+        }
+        catch { }
+
+        return false;
+    }
+
+    public int? FindInteractiveElementAtPoint(long windowId, int screenX, int screenY)
+    {
+        if (!_elementCache.TryGetValue(windowId, out var map)) return null;
+
+        // Pick the smallest (most specific) cached interactive element containing (screenX, screenY)
+        int? bestIndex = null;
+        double bestArea = double.MaxValue;
+
+        foreach (var kv in map)
+        {
+            var e = kv.Value;
+            if (e.Index == 1 || e.Actions.Count == 0) continue;
+            var r = e.Bounds;
+            if (r.IsEmpty || r.Width <= 0 || r.Height <= 0) continue;
+            if (screenX >= r.Left && screenX <= r.Right && screenY >= r.Top && screenY <= r.Bottom)
+            {
+                double area = r.Width * r.Height;
+                if (area < bestArea)
+                {
+                    bestArea = area;
+                    bestIndex = e.Index;
+                }
+            }
+        }
+
+        return bestIndex;
+    }
+
+    public bool TryBackgroundScrollElement(long windowId, int elementIndex, int scrollX, int scrollY)
+    {
+        var entry = GetIndexedElement(windowId, elementIndex);
+        SafetyGuard.EnsureWindowAllowed(entry.SourceWindow);
+
+        try
+        {
+            if (entry.Element.TryGetCurrentPattern(ScrollPattern.Pattern, out object? spObj) && spObj is ScrollPattern sp)
+            {
+                ScrollAmount h = scrollX > 0 ? ScrollAmount.SmallIncrement : (scrollX < 0 ? ScrollAmount.SmallDecrement : ScrollAmount.NoAmount);
+                ScrollAmount v = scrollY > 0 ? ScrollAmount.SmallIncrement : (scrollY < 0 ? ScrollAmount.SmallDecrement : ScrollAmount.NoAmount);
+                sp.Scroll(h, v);
+                Thread.Sleep(60);
+                return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    public bool TryAppendValue(long windowId, int elementIndex, string text)
+    {
+        var entry = GetIndexedElement(windowId, elementIndex);
+        SafetyGuard.EnsureWindowAllowed(entry.SourceWindow);
+
+        try
+        {
+            if (entry.Element.TryGetCurrentPattern(ValuePattern.Pattern, out object? vpObj) && vpObj is ValuePattern vp)
+            {
+                if (!vp.Current.IsReadOnly)
+                {
+                    string existing = vp.Current.Value ?? "";
+                    vp.SetValue(existing + text);
+                    Thread.Sleep(50);
+                    return true;
+                }
+            }
+        }
+        catch { }
+        return false;
+    }
+
     public bool TrySetValue(long windowId, int elementIndex, string value)
     {
         var entry = GetIndexedElement(windowId, elementIndex);

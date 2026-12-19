@@ -267,9 +267,14 @@ internal static class WindowDiscovery
             .ToList();
     }
 
-    public static void LaunchApp(string appSpec)
+    public static void LaunchApp(string appSpec, bool background = true)
     {
         SafetyGuard.EnsureAppLaunchAllowed(appSpec);
+
+        IntPtr prevForeground = background ? NativeMethods.GetForegroundWindow() : IntPtr.Zero;
+        var existingHwnds = background
+            ? new HashSet<long>(ListWindows(includeBlocked: true).Select(w => w.Id))
+            : null;
 
         string resolved = appSpec.Trim();
         if (WellKnownApps.TryGetValue(resolved, out string? known))
@@ -282,7 +287,6 @@ internal static class WindowDiscovery
                  !resolved.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase))
         {
             var installed = GetInstalledAppsCached();
-            // Prefer exact display name or exact AUMID/target match, then substring match on AUMID/name
             var match = installed.FirstOrDefault(x =>
                             x.Name.Equals(resolved, StringComparison.OrdinalIgnoreCase) ||
                             x.Target.Equals(resolved, StringComparison.OrdinalIgnoreCase))
@@ -327,7 +331,105 @@ internal static class WindowDiscovery
         }
 
         Process.Start(psi);
-        Thread.Sleep(250);
+
+        if (background && prevForeground != IntPtr.Zero && existingHwnds != null)
+        {
+            // Keep the user's active window in front even if a newly launched UWP/Electron app steals focus twice during startup
+            bool pushedOnce = false;
+            int quietTicksAfterPush = 0;
+            for (int i = 0; i < 24; i++)
+            {
+                Thread.Sleep(80);
+                IntPtr curFg = NativeMethods.GetForegroundWindow();
+                if (curFg != IntPtr.Zero && curFg != prevForeground && !existingHwnds.Contains(curFg.ToInt64()))
+                {
+                    SendWindowToBackground(curFg, prevForeground);
+                    pushedOnce = true;
+                    quietTicksAfterPush = 0;
+                }
+                else if (pushedOnce && ++quietTicksAfterPush >= 4)
+                {
+                    break;
+                }
+            }
+        }
+        else
+        {
+            Thread.Sleep(250);
+        }
+    }
+
+    public static void EnsureRenderableInBackground(IntPtr hWnd)
+    {
+        SafetyGuard.EnsureWindowAllowed(hWnd);
+        if (NativeMethods.IsIconic(hWnd))
+        {
+            IntPtr prevFg = NativeMethods.GetForegroundWindow();
+            NativeMethods.ShowWindow(hWnd, NativeMethods.SW_SHOWNOACTIVATE);
+            NativeMethods.SetWindowPos(
+                hWnd,
+                NativeMethods.HWND_BOTTOM,
+                0, 0, 0, 0,
+                NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+            if (prevFg != IntPtr.Zero && prevFg != hWnd && NativeMethods.GetForegroundWindow() != prevFg)
+            {
+                RestoreForegroundQuietly(prevFg);
+            }
+            Thread.Sleep(100);
+        }
+    }
+
+    public static void SendWindowToBackground(IntPtr hWnd, IntPtr restoreForeground)
+    {
+        if (hWnd != IntPtr.Zero && NativeMethods.IsWindow(hWnd))
+        {
+            // SW_MINIMIZE deactivates the newly popped window and returns foreground focus
+            // to the user's active window; SW_SHOWNOACTIVATE + HWND_BOTTOM then keeps the
+            // target renderable behind other windows for PrintWindow & UIA.
+            NativeMethods.ShowWindow(hWnd, NativeMethods.SW_MINIMIZE);
+            Thread.Sleep(50);
+            NativeMethods.ShowWindow(hWnd, NativeMethods.SW_SHOWNOACTIVATE);
+            NativeMethods.SetWindowPos(
+                hWnd,
+                NativeMethods.HWND_BOTTOM,
+                0, 0, 0, 0,
+                NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+        }
+        if (restoreForeground != IntPtr.Zero && restoreForeground != hWnd && NativeMethods.IsWindow(restoreForeground) &&
+            NativeMethods.GetForegroundWindow() != restoreForeground)
+        {
+            RestoreForegroundQuietly(restoreForeground);
+        }
+    }
+
+    public static void RestoreForegroundQuietly(IntPtr hWnd)
+    {
+        if (hWnd == IntPtr.Zero || !NativeMethods.IsWindow(hWnd)) return;
+        if (NativeMethods.GetForegroundWindow() == hWnd) return;
+
+        IntPtr curFg = NativeMethods.GetForegroundWindow();
+        uint currentThread = NativeMethods.GetCurrentThreadId();
+        uint fgThread = curFg != IntPtr.Zero ? NativeMethods.GetWindowThreadProcessId(curFg, out _) : 0;
+        uint targetThread = NativeMethods.GetWindowThreadProcessId(hWnd, out uint targetPid);
+
+        NativeMethods.AllowSetForegroundWindow((int)targetPid);
+        bool attachedFg = false;
+        bool attachedTarget = false;
+        try
+        {
+            if (fgThread != 0 && fgThread != currentThread)
+                attachedFg = NativeMethods.AttachThreadInput(currentThread, fgThread, true);
+            if (targetThread != 0 && targetThread != currentThread)
+                attachedTarget = NativeMethods.AttachThreadInput(currentThread, targetThread, true);
+
+            NativeMethods.BringWindowToTop(hWnd);
+            NativeMethods.SetForegroundWindow(hWnd);
+        }
+        finally
+        {
+            if (attachedTarget) NativeMethods.AttachThreadInput(currentThread, targetThread, false);
+            if (attachedFg) NativeMethods.AttachThreadInput(currentThread, fgThread, false);
+        }
     }
 
     public static bool ActivateWindow(IntPtr hWnd)

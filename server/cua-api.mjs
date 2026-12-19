@@ -111,7 +111,11 @@ export class ComputerUseEngine {
       async launch_app(input) {
         const app = typeof input === "string" ? input : input?.app;
         if (!app) throw new Error("launch_app requires { app }");
-        return await self.helper.request("launch_app", { app });
+        return await self.helper.request("launch_app", {
+          app,
+          foreground: input?.foreground,
+          background: input?.background,
+        });
       },
 
       async activate_window(input) {
@@ -150,6 +154,9 @@ export class ComputerUseEngine {
           mouse_button: input?.mouse_button ?? input?.mouseButton ?? "left",
           click_count: input?.click_count ?? input?.clickCount ?? 1,
           screenshotId: input?.screenshotId,
+          foreground: input?.foreground,
+          background: input?.background,
+          restore_focus: input?.restore_focus ?? input?.restoreFocus,
         });
       },
 
@@ -163,6 +170,9 @@ export class ComputerUseEngine {
           to_y: input?.to_y,
           mouse_button: input?.mouse_button ?? "left",
           screenshotId: input?.screenshotId,
+          foreground: input?.foreground,
+          background: input?.background,
+          restore_focus: input?.restore_focus ?? input?.restoreFocus,
         });
       },
 
@@ -176,17 +186,32 @@ export class ComputerUseEngine {
           scrollX: input?.scrollX ?? 0,
           scrollY: input?.scrollY ?? 0,
           screenshotId: input?.screenshotId,
+          foreground: input?.foreground,
+          background: input?.background,
+          restore_focus: input?.restore_focus ?? input?.restoreFocus,
         });
       },
 
       async press_key(input) {
         const windowId = extractWindowId(input?.window ?? input);
-        return await self.helper.request("press_key", { windowId, key: input?.key });
+        return await self.helper.request("press_key", {
+          windowId,
+          key: input?.key,
+          foreground: input?.foreground,
+          background: input?.background,
+          restore_focus: input?.restore_focus ?? input?.restoreFocus,
+        });
       },
 
       async type_text(input) {
         const windowId = extractWindowId(input?.window ?? input);
-        return await self.helper.request("type_text", { windowId, text: input?.text ?? "" });
+        return await self.helper.request("type_text", {
+          windowId,
+          text: input?.text ?? "",
+          foreground: input?.foreground,
+          background: input?.background,
+          restore_focus: input?.restore_focus ?? input?.restoreFocus,
+        });
       },
 
       async paste(input) {
@@ -195,6 +220,9 @@ export class ComputerUseEngine {
           windowId,
           text: input?.text ?? "",
           format: input?.format ?? "text",
+          foreground: input?.foreground,
+          background: input?.background,
+          restore_focus: input?.restore_focus ?? input?.restoreFocus,
         });
       },
 
@@ -204,6 +232,9 @@ export class ComputerUseEngine {
           windowId,
           element_index: input?.element_index ?? input?.elementIndex,
           value: String(input?.value ?? ""),
+          foreground: input?.foreground,
+          background: input?.background,
+          restore_focus: input?.restore_focus ?? input?.restoreFocus,
         });
       },
 
@@ -308,6 +339,9 @@ export class ComputerUseEngine {
               element_index: target,
               mouse_button: options.mouseButton ?? options.mouse_button ?? "left",
               click_count: options.clickCount ?? options.click_count ?? 1,
+              foreground: options.foreground,
+              background: options.background,
+              restore_focus: options.restoreFocus ?? options.restore_focus,
             });
           }
           if (Array.isArray(target) && target.length >= 2) {
@@ -318,6 +352,9 @@ export class ComputerUseEngine {
               mouse_button: options.mouseButton ?? options.mouse_button ?? "left",
               click_count: options.clickCount ?? options.click_count ?? 1,
               screenshotId: options.screenshotId,
+              foreground: options.foreground,
+              background: options.background,
+              restore_focus: options.restoreFocus ?? options.restore_focus,
             });
           }
           throw new Error("app.click(target) expects an elementIndex number or [x, y] coordinate array.");
@@ -335,17 +372,26 @@ export class ComputerUseEngine {
             to_y: Number(to[1]),
             mouse_button: options.mouseButton ?? "left",
             screenshotId: options.screenshotId,
+            foreground: options.foreground,
+            background: options.background,
+            restore_focus: options.restoreFocus ?? options.restore_focus,
           });
         },
 
         async scroll(target, direction, amount = 3) {
           let pixels = 360;
           let screenshotId;
+          let foreground;
+          let background;
+          let restore_focus;
           if (typeof amount === "number") {
             pixels = Math.round(amount * 120);
           } else if (amount && typeof amount === "object") {
             pixels = Math.round(amount.pixels ?? (amount.pages ?? 3) * 120);
             screenshotId = amount.screenshotId;
+            foreground = amount.foreground;
+            background = amount.background;
+            restore_focus = amount.restoreFocus ?? amount.restore_focus;
           }
 
           let scrollX = 0;
@@ -358,7 +404,7 @@ export class ComputerUseEngine {
           else throw new Error(`Unsupported scroll direction '${direction}'. Use up, down, left, or right.`);
 
           if (typeof target === "number") {
-            return await sky.scroll({ window: currentWindow, element_index: target, scrollX, scrollY });
+            return await sky.scroll({ window: currentWindow, element_index: target, scrollX, scrollY, foreground, background, restore_focus });
           }
           if (Array.isArray(target) && target.length >= 2) {
             return await sky.scroll({
@@ -368,13 +414,22 @@ export class ComputerUseEngine {
               scrollX,
               scrollY,
               screenshotId,
+              foreground,
+              background,
+              restore_focus,
             });
           }
           throw new Error("app.scroll(target, direction, amount) expects an elementIndex or [x, y].");
         },
 
-        async typeText(text) {
-          return await sky.type_text({ window: currentWindow, text: String(text ?? "") });
+        async typeText(text, options = {}) {
+          return await sky.type_text({
+            window: currentWindow,
+            text: String(text ?? ""),
+            foreground: options.foreground,
+            background: options.background,
+            restore_focus: options.restoreFocus ?? options.restore_focus,
+          });
         },
 
         async paste(text, options = {}) {
@@ -382,18 +437,30 @@ export class ComputerUseEngine {
             window: currentWindow,
             text: String(text ?? ""),
             format: options.format ?? "text",
+            foreground: options.foreground,
+            background: options.background,
+            restore_focus: options.restoreFocus ?? options.restore_focus,
           });
         },
 
-        async pressKey(key) {
-          return await sky.press_key({ window: currentWindow, key: String(key) });
+        async pressKey(key, options = {}) {
+          return await sky.press_key({
+            window: currentWindow,
+            key: String(key),
+            foreground: options.foreground,
+            background: options.background,
+            restore_focus: options.restoreFocus ?? options.restore_focus,
+          });
         },
 
-        async setValue(elementIndex, value) {
+        async setValue(elementIndex, value, options = {}) {
           return await sky.set_value({
             window: currentWindow,
             element_index: Number(elementIndex),
             value: String(value ?? ""),
+            foreground: options.foreground,
+            background: options.background,
+            restore_focus: options.restoreFocus ?? options.restore_focus,
           });
         },
 
@@ -478,7 +545,7 @@ export class ComputerUseEngine {
         let wins = await sky.list_windows();
         let win = wins.find(matchFn);
         if (!win) {
-          await sky.launch_app({ app: spec });
+          await sky.launch_app({ app: spec, foreground: Boolean(options.foreground) });
           const maxAttempts = options.maxWaitMs ? Math.ceil(options.maxWaitMs / 150) : 35;
           for (let i = 0; i < maxAttempts; i++) {
             await new Promise((r) => setTimeout(r, 150));
@@ -490,7 +557,8 @@ export class ComputerUseEngine {
         if (!win) {
           throw new Error(`App "${spec}" did not expose a visible window after launch.`);
         }
-        if (win.isMinimized || options.activate !== false) {
+        // Background-first: NEVER steal foreground focus unless explicitly requested!
+        if (options.foreground === true || options.activate === true) {
           await sky.activate_window({ window: win });
           win = await sky.get_window({ id: win.id });
         }

@@ -21,14 +21,16 @@ final class OverlayManager {
         highlightWindow = createHighlightWindow()
     }
 
-    func showActive(detail: String? = nil, targetBounds: WindowBounds? = nil) {
+    func showActive(detail: String? = nil, targetBounds: WindowBounds? = nil, isBackground: Bool = true, targetIsForeground: Bool = false) {
         guard enabled else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self = self, let pill = self.pillWindow else { return }
             self.flashTimer?.invalidate()
             self.flashTimer = nil
 
-            self.statusField?.stringValue = "Antigravity is using your computer"
+            self.statusField?.stringValue = isBackground
+                ? "Antigravity is working in background"
+                : "Antigravity is using your computer"
             if let d = detail, !d.isEmpty {
                 let clipped = d.count > 46 ? String(d.prefix(43)) + "..." : d
                 self.detailField?.stringValue = clipped
@@ -38,10 +40,11 @@ final class OverlayManager {
             }
             self.dotView?.layer?.backgroundColor = NSColor(calibratedRed: 0.23, green: 0.51, blue: 0.96, alpha: 1.0).cgColor
 
-            self.positionPillTopCenter(targetBounds: targetBounds)
+            self.positionPillTopCenter(targetBounds: isBackground ? nil : targetBounds)
             pill.orderFrontRegardless()
 
-            self.updateHighlight(targetBounds: targetBounds)
+            // Only draw the highlight frame when the target window is actually frontmost
+            self.updateHighlight(targetBounds: targetIsForeground ? targetBounds : nil)
 
             self.idleTimer?.invalidate()
             self.idleTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: false) { [weak self] _ in

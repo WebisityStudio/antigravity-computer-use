@@ -1,7 +1,8 @@
 # Desktop Computer Use Rules (Windows & macOS)
 
 - **Prefer specialized tools first:** Use Antigravity's built-in `browser` subagent for web pages and web apps, and `run_command` / file tools for CLI or file tasks. Use **Computer Use** (`computer-use_cua`) for **native Windows or macOS desktop applications** and visual GUI workflows.
-- **Fast execution (low latency):**
+- **Background-first & fast execution:**
+  - All observations (`openApp`, `getAXState`, `getScreenshot`) and default actions run **in the background** without stealing foreground focus or hijacking the user's mouse so the user can keep working uninterrupted in Antigravity. Only pass `{ foreground: true }` if a sandboxed Electron/canvas surface visibly ignores background messages (foreground actions automatically restore the user's cursor & active window afterward).
   - For interactive multi-step desktop GUI tasks, prefer delegating to the `desktop-operator` subagent via `invoke_subagent` with `Model: "flash"` (just like the built-in `browser` subagent) for sub-second reasoning per GUI step.
   - When acting directly, call `call_mcp_tool` with `ServerName: "computer-use_cua"`, `ToolName: "cua_js"`, `Arguments: { "title": "...", "code": "..." }` using `let app = await cua.openApp("AppName")` to open/bind/inspect in one step, and batch deterministic actions + refresh in one call.
   - Screenshots are returned as compact JPEGs (`~25–40 KB`, ~60ms capture). If the image is inlined in the tool response, act immediately; only call `read_file` on an offloaded path if no inline image was included.

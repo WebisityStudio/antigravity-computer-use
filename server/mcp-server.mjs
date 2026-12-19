@@ -11,9 +11,9 @@ const SERVER_INFO = {
 };
 
 const SERVER_INSTRUCTIONS = [
-  "Native Windows & macOS desktop automation (UI Automation / Accessibility + per-window screenshots + native input injection).",
+  "Native Windows & macOS desktop automation operating in NON-DISRUPTIVE BACKGROUND MODE by default (UI Automation / Accessibility + occluded per-window screenshots + background message/PID input without stealing focus or hijacking the user's cursor).",
   "Prefer Antigravity's built-in browser subagent for web pages; use Computer Use for native desktop apps.",
-  "You can use EITHER the persistent JavaScript REPL (`cua_js`, `cua_reset`) for batched multi-step workflows (Codex-style), OR the discrete `cua_*` tools for single atomic actions.",
+  "Do NOT call activate_window or pass { foreground: true } unless a target app (such as a sandboxed canvas/Electron surface) visibly ignores background input.",
   "Always stop immediately if `USER_CANCELLED` (Esc kill-switch), `DESKTOP_LOCKED`, or `PERMISSION_REQUIRED` is reported.",
 ].join(" ");
 
@@ -71,11 +71,12 @@ const TOOLS = [
   },
   {
     name: "cua_launch_app",
-    description: "Launch a desktop app by name, bundle ID, Start Menu shortcut, or explicit path (blocked for terminals/shells).",
+    description: "Launch a desktop app in the background by default (without stealing focus) by name, bundle ID, Start Menu shortcut, or explicit path.",
     inputSchema: {
       type: "object",
       properties: {
         app: { type: "string", description: "App name (e.g. 'Calculator', 'Notes', 'Notepad'), bundle ID, or path." },
+        foreground: { type: "boolean", description: "Set true to bring the launched app to the foreground. Default false (background)." },
       },
       required: ["app"],
     },
@@ -121,6 +122,8 @@ const TOOLS = [
         screenshotId: { type: "string", description: "Optional screenshotId when clicking inside a popup/dialog screenshot." },
         mouse_button: { type: "string", enum: ["left", "right", "middle"], description: "Default 'left'." },
         click_count: { type: "number", description: "1 for single click, 2 for double click, 3 for triple click. Default 1." },
+        foreground: { type: "boolean", description: "Default false (runs silently in background via UIA/AX/PostMessage/postToPid). Set true only if the app ignores background input." },
+        restore_focus: { type: "boolean", description: "When foreground=true, restore the user's cursor and active window afterward. Default true." },
       },
       required: ["windowId"],
     },
@@ -133,6 +136,8 @@ const TOOLS = [
       properties: {
         windowId: { type: "number" },
         text: { type: "string" },
+        foreground: { type: "boolean", description: "Default false (background). Set true only if app ignores background input." },
+        restore_focus: { type: "boolean", description: "When foreground=true, restore user focus afterward. Default true." },
       },
       required: ["windowId", "text"],
     },
@@ -159,6 +164,8 @@ const TOOLS = [
       properties: {
         windowId: { type: "number" },
         key: { type: "string" },
+        foreground: { type: "boolean", description: "Default false (background). Set true only if app ignores background input." },
+        restore_focus: { type: "boolean", description: "When foreground=true, restore user focus afterward. Default true." },
       },
       required: ["windowId", "key"],
     },
@@ -255,7 +262,7 @@ async function handleToolCall(name, args = {}) {
     }
 
     case "cua_launch_app": {
-      await sky.launch_app({ app: args.app });
+      await sky.launch_app({ app: args.app, foreground: args.foreground });
       const windows = await sky.list_windows();
       return {
         content: [

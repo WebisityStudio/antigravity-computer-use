@@ -169,10 +169,11 @@ internal static class Program
             {
                 killSwitch.ThrowIfCancelled();
                 string appName = GetRequiredString(p, "app");
+                bool bg = IsBackgroundCall(p);
                 killSwitch.Arm();
-                overlay.ShowActive($"Launching {Path.GetFileNameWithoutExtension(appName)}");
-                WindowDiscovery.LaunchApp(appName);
-                return new { ok = true };
+                overlay.ShowActive($"Launching {Path.GetFileNameWithoutExtension(appName)}", IntPtr.Zero, bg);
+                WindowDiscovery.LaunchApp(appName, background: bg);
+                return new { ok = true, background = bg };
             }
 
             case "activate_window":
@@ -181,7 +182,7 @@ internal static class Program
                 long windowId = GetRequiredWindowId(p);
                 IntPtr hwnd = new(windowId);
                 killSwitch.Arm();
-                overlay.ShowActive($"Activating {ShortTitle(hwnd)}", hwnd);
+                overlay.ShowActive($"Activating {ShortTitle(hwnd)}", hwnd, isBackground: false);
                 WindowDiscovery.ActivateWindow(hwnd);
                 return new { ok = true };
             }
@@ -199,7 +200,10 @@ internal static class Program
 
                 SafetyGuard.EnsureWindowAllowed(hwnd);
                 killSwitch.Arm();
-                overlay.ShowActive($"Inspecting {ShortTitle(hwnd)}", hwnd);
+                overlay.ShowActive($"Inspecting {ShortTitle(hwnd)}", hwnd, isBackground: true);
+
+                // If minimized, restore behind current windows without stealing focus so PrintWindow/UIA can inspect it
+                WindowDiscovery.EnsureRenderableInBackground(hwnd);
 
                 var winDto = WindowDiscovery.GetWindow(windowId);
                 AccessibilityStateDto? ax = includeText ? uia.CaptureTree(hwnd) : null;
@@ -224,9 +228,20 @@ internal static class Program
                 int clickCount = GetInt(p, "click_count", 1);
                 int? elemIndex = GetNullableInt(p, "element_index");
                 string? shotId = GetString(p, "screenshotId");
+                bool bg = IsBackgroundCall(p);
+                bool restoreFocus = GetBool(p, "restore_focus", defaultValue: true);
 
                 killSwitch.Arm();
-                overlay.ShowActive($"Clicking in {ShortTitle(hwnd)}", hwnd);
+                overlay.ShowActive($"Clicking in {ShortTitle(hwnd)}", hwnd, bg);
+
+                // In background mode, prefer zero-focus UIA patterns first (Invoke / Toggle / Select / Expand)
+                if (bg && button.Equals("left", StringComparison.OrdinalIgnoreCase) && clickCount == 1)
+                {
+                    if (elemIndex.HasValue && uia.TryBackgroundClickElement(windowId, elemIndex.Value, out string uiaMethod))
+                    {
+                        return new { ok = true, mode = uiaMethod, background = true };
+                    }
+                }
 
                 int sx, sy;
                 IntPtr resolvedWin;
@@ -239,10 +254,29 @@ internal static class Program
                     double x = GetRequiredDouble(p, "x");
                     double y = GetRequiredDouble(p, "y");
                     (sx, sy, resolvedWin) = capture.ResolveCoordinates(windowId, x, y, shotId);
+
+                    // Even for coordinate clicks in background mode, if the point hits a cached interactive UIA element, invoke via UIA cleanly!
+                    if (bg && button.Equals("left", StringComparison.OrdinalIgnoreCase) && clickCount == 1)
+                    {
+                        int? hitIdx = uia.FindInteractiveElementAtPoint(windowId, sx, sy);
+                        if (hitIdx.HasValue && uia.TryBackgroundClickElement(windowId, hitIdx.Value, out string uiaMethod))
+                        {
+                            return new { ok = true, screenX = sx, screenY = sy, mode = uiaMethod, background = true };
+                        }
+                    }
                 }
 
-                input.ClickAt(resolvedWin, sx, sy, button, clickCount);
-                return new { ok = true, screenX = sx, screenY = sy };
+                if (bg)
+                {
+                    input.BackgroundClickAt(resolvedWin, sx, sy, button, clickCount);
+                    return new { ok = true, screenX = sx, screenY = sy, mode = "postMessage", background = true };
+                }
+
+                input.RunWithOptionalFocusRestore(resolvedWin, restoreFocus, () =>
+                {
+                    input.ClickAt(resolvedWin, sx, sy, button, clickCount);
+                });
+                return new { ok = true, screenX = sx, screenY = sy, mode = "sendInput", background = false };
             }
 
             case "drag":
@@ -256,14 +290,25 @@ internal static class Program
                 double toY = GetRequiredDouble(p, "to_y");
                 string button = GetString(p, "mouse_button") ?? "left";
                 string? shotId = GetString(p, "screenshotId");
+                bool bg = IsBackgroundCall(p);
+                bool restoreFocus = GetBool(p, "restore_focus", defaultValue: true);
 
                 killSwitch.Arm();
-                overlay.ShowActive($"Dragging in {ShortTitle(hwnd)}", hwnd);
+                overlay.ShowActive($"Dragging in {ShortTitle(hwnd)}", hwnd, bg);
 
                 var (sx1, sy1, resolvedWin) = capture.ResolveCoordinates(windowId, fromX, fromY, shotId);
                 var (sx2, sy2, _) = capture.ResolveCoordinates(windowId, toX, toY, shotId);
-                input.Drag(resolvedWin, sx1, sy1, sx2, sy2, button);
-                return new { ok = true };
+                if (bg)
+                {
+                    input.BackgroundDrag(resolvedWin, sx1, sy1, sx2, sy2, button);
+                    return new { ok = true, background = true };
+                }
+
+                input.RunWithOptionalFocusRestore(resolvedWin, restoreFocus, () =>
+                {
+                    input.Drag(resolvedWin, sx1, sy1, sx2, sy2, button);
+                });
+                return new { ok = true, background = false };
             }
 
             case "scroll":
@@ -275,9 +320,16 @@ internal static class Program
                 int scrollY = GetInt(p, "scrollY", 0);
                 int? elemIndex = GetNullableInt(p, "element_index");
                 string? shotId = GetString(p, "screenshotId");
+                bool bg = IsBackgroundCall(p);
+                bool restoreFocus = GetBool(p, "restore_focus", defaultValue: true);
 
                 killSwitch.Arm();
-                overlay.ShowActive($"Scrolling in {ShortTitle(hwnd)}", hwnd);
+                overlay.ShowActive($"Scrolling in {ShortTitle(hwnd)}", hwnd, bg);
+
+                if (bg && elemIndex.HasValue && uia.TryBackgroundScrollElement(windowId, elemIndex.Value, scrollX, scrollY))
+                {
+                    return new { ok = true, mode = "uia:Scroll", background = true };
+                }
 
                 int sx, sy;
                 IntPtr resolvedWin;
@@ -292,8 +344,17 @@ internal static class Program
                     (sx, sy, resolvedWin) = capture.ResolveCoordinates(windowId, x, y, shotId);
                 }
 
-                input.ScrollAt(resolvedWin, sx, sy, scrollX, scrollY);
-                return new { ok = true };
+                if (bg)
+                {
+                    input.BackgroundScrollAt(resolvedWin, sx, sy, scrollX, scrollY);
+                    return new { ok = true, mode = "postMessage", background = true };
+                }
+
+                input.RunWithOptionalFocusRestore(resolvedWin, restoreFocus, () =>
+                {
+                    input.ScrollAt(resolvedWin, sx, sy, scrollX, scrollY);
+                });
+                return new { ok = true, mode = "sendInput", background = false };
             }
 
             case "press_key":
@@ -302,11 +363,22 @@ internal static class Program
                 long windowId = GetRequiredWindowId(p);
                 IntPtr hwnd = new(windowId);
                 string key = GetRequiredString(p, "key");
+                bool bg = IsBackgroundCall(p);
+                bool restoreFocus = GetBool(p, "restore_focus", defaultValue: true);
 
                 killSwitch.Arm();
-                overlay.ShowActive($"Key '{key}' in {ShortTitle(hwnd)}", hwnd);
-                input.PressKey(hwnd, key);
-                return new { ok = true };
+                overlay.ShowActive($"Key '{key}' in {ShortTitle(hwnd)}", hwnd, bg);
+                if (bg)
+                {
+                    input.BackgroundPressKey(hwnd, key);
+                    return new { ok = true, background = true };
+                }
+
+                input.RunWithOptionalFocusRestore(hwnd, restoreFocus, () =>
+                {
+                    input.PressKey(hwnd, key);
+                });
+                return new { ok = true, background = false };
             }
 
             case "type_text":
@@ -315,11 +387,22 @@ internal static class Program
                 long windowId = GetRequiredWindowId(p);
                 IntPtr hwnd = new(windowId);
                 string text = GetRequiredString(p, "text");
+                bool bg = IsBackgroundCall(p);
+                bool restoreFocus = GetBool(p, "restore_focus", defaultValue: true);
 
                 killSwitch.Arm();
-                overlay.ShowActive($"Typing in {ShortTitle(hwnd)}", hwnd);
-                input.TypeText(hwnd, text);
-                return new { ok = true };
+                overlay.ShowActive($"Typing in {ShortTitle(hwnd)}", hwnd, bg);
+                if (bg)
+                {
+                    input.BackgroundTypeText(hwnd, text);
+                    return new { ok = true, background = true };
+                }
+
+                input.RunWithOptionalFocusRestore(hwnd, restoreFocus, () =>
+                {
+                    input.TypeText(hwnd, text);
+                });
+                return new { ok = true, background = false };
             }
 
             case "paste":
@@ -329,11 +412,22 @@ internal static class Program
                 IntPtr hwnd = new(windowId);
                 string text = GetRequiredString(p, "text");
                 string format = GetString(p, "format") ?? "text";
+                bool bg = IsBackgroundCall(p);
+                bool restoreFocus = GetBool(p, "restore_focus", defaultValue: true);
 
                 killSwitch.Arm();
-                overlay.ShowActive($"Pasting into {ShortTitle(hwnd)}", hwnd);
-                input.Paste(hwnd, text, format);
-                return new { ok = true };
+                overlay.ShowActive($"Pasting into {ShortTitle(hwnd)}", hwnd, bg);
+                if (bg)
+                {
+                    input.BackgroundPaste(hwnd, text, format);
+                    return new { ok = true, background = true };
+                }
+
+                input.RunWithOptionalFocusRestore(hwnd, restoreFocus, () =>
+                {
+                    input.Paste(hwnd, text, format);
+                });
+                return new { ok = true, background = false };
             }
 
             case "set_value":
@@ -343,19 +437,32 @@ internal static class Program
                 IntPtr hwnd = new(windowId);
                 int elemIndex = GetRequiredInt(p, "element_index");
                 string value = GetRequiredString(p, "value");
+                bool bg = IsBackgroundCall(p);
+                bool restoreFocus = GetBool(p, "restore_focus", defaultValue: true);
 
                 killSwitch.Arm();
-                overlay.ShowActive($"Setting value in {ShortTitle(hwnd)}", hwnd);
+                overlay.ShowActive($"Setting value in {ShortTitle(hwnd)}", hwnd, bg);
 
                 bool usedPattern = uia.TrySetValue(windowId, elemIndex, value);
                 if (!usedPattern)
                 {
                     var (sx, sy, resolvedWin) = uia.GetElementClickPoint(windowId, elemIndex);
-                    input.ClickAt(resolvedWin, sx, sy, "left", 1);
-                    input.PressKey(resolvedWin, "Control_L+a");
-                    input.TypeText(resolvedWin, value);
+                    if (bg)
+                    {
+                        input.BackgroundClickAt(resolvedWin, sx, sy, "left", 1);
+                        input.BackgroundTypeText(resolvedWin, value);
+                    }
+                    else
+                    {
+                        input.RunWithOptionalFocusRestore(resolvedWin, restoreFocus, () =>
+                        {
+                            input.ClickAt(resolvedWin, sx, sy, "left", 1);
+                            input.PressKey(resolvedWin, "Control_L+a");
+                            input.TypeText(resolvedWin, value);
+                        });
+                    }
                 }
-                return new { ok = true, usedPattern };
+                return new { ok = true, usedPattern, background = bg };
             }
 
             case "perform_secondary_action":
@@ -367,9 +474,9 @@ internal static class Program
                 string action = GetRequiredString(p, "action");
 
                 killSwitch.Arm();
-                overlay.ShowActive($"{action} in {ShortTitle(hwnd)}", hwnd);
+                overlay.ShowActive($"{action} in {ShortTitle(hwnd)}", hwnd, isBackground: true);
                 uia.PerformSecondaryAction(windowId, elemIndex, action);
-                return new { ok = true };
+                return new { ok = true, background = true };
             }
 
             default:
@@ -413,6 +520,24 @@ internal static class Program
                 try { await Task.Delay(500, ct); } catch { break; }
             }
         }
+    }
+
+    private static bool IsBackgroundCall(JsonElement p)
+    {
+        if (p.ValueKind == JsonValueKind.Object)
+        {
+            if (p.TryGetProperty("foreground", out var fg))
+            {
+                if (fg.ValueKind == JsonValueKind.True) return false;
+                if (fg.ValueKind == JsonValueKind.False) return true;
+            }
+            if (p.TryGetProperty("background", out var bg))
+            {
+                if (bg.ValueKind == JsonValueKind.True) return true;
+                if (bg.ValueKind == JsonValueKind.False) return false;
+            }
+        }
+        return !string.Equals(Environment.GetEnvironmentVariable("AGY_CUA_MODE"), "foreground", StringComparison.OrdinalIgnoreCase);
     }
 
     private static string ShortTitle(IntPtr hwnd)

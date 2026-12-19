@@ -56,7 +56,7 @@ internal sealed class OverlayManager : IDisposable
         };
     }
 
-    public void ShowActive(string? detail = null, IntPtr targetWindow = default)
+    public void ShowActive(string? detail = null, IntPtr targetWindow = default, bool isBackground = true)
     {
         IsActive = true;
         if (!_enabled || _disposed) return;
@@ -68,7 +68,9 @@ internal sealed class OverlayManager : IDisposable
 
             if (_statusLabel != null)
             {
-                _statusLabel.Text = "Antigravity is using your computer";
+                _statusLabel.Text = isBackground
+                    ? "Antigravity is working in background"
+                    : "Antigravity is using your computer";
             }
             if (_detailLabel != null)
             {
@@ -87,14 +89,16 @@ internal sealed class OverlayManager : IDisposable
                 _statusDot.Fill = new SolidColorBrush(WpfColor.FromRgb(0x3B, 0x82, 0xF6));
             }
 
-            PositionPillTopCenter(targetWindow);
+            PositionPillTopCenter(isBackground ? IntPtr.Zero : targetWindow);
             if (!_pillWindow.IsVisible)
             {
                 _pillWindow.Show();
                 MakeWindowClickThrough(_pillWindow);
             }
 
-            UpdateTargetHighlight(targetWindow);
+            // Never draw a target border on top of the user's active window when targeting an occluded background window
+            bool targetIsForeground = targetWindow != IntPtr.Zero && NativeMethods.GetForegroundWindow() == targetWindow;
+            UpdateTargetHighlight(targetIsForeground ? targetWindow : IntPtr.Zero);
 
             _idleTimer?.Stop();
             _idleTimer?.Start();

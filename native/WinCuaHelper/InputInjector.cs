@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Threading;
@@ -8,6 +9,7 @@ internal sealed class InputInjector
 {
     private readonly EscapeKillSwitch _killSwitch;
     private readonly Dispatcher _uiDispatcher;
+    private readonly ConcurrentDictionary<long, IntPtr> _lastBgTarget = new();
 
     private static readonly Dictionary<string, (ushort Vk, bool Extended)> KeyMap = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -87,6 +89,262 @@ internal sealed class InputInjector
         _killSwitch = killSwitch;
         _uiDispatcher = uiDispatcher;
     }
+
+    public void BackgroundClickAt(IntPtr targetWindow, int screenX, int screenY, string button = "left", int clickCount = 1)
+    {
+        _killSwitch.ThrowIfCancelled();
+        SafetyGuard.EnsureWindowAllowed(targetWindow);
+
+        IntPtr child = DeepestChildAtScreenPoint(targetWindow, screenX, screenY);
+        _lastBgTarget[targetWindow.ToInt64()] = child;
+
+        var pt = new NativeMethods.POINT { X = screenX, Y = screenY };
+        NativeMethods.ScreenToClient(child, ref pt);
+        IntPtr lParam = MakeLParam(pt.X, pt.Y);
+
+        var (downMsg, upMsg, dblMsg, wParamDown) = ResolveBgMouseButton(button);
+        NativeMethods.PostMessage(child, NativeMethods.WM_MOUSEMOVE, IntPtr.Zero, lParam);
+
+        int count = Math.Clamp(clickCount, 1, 3);
+        for (int i = 0; i < count; i++)
+        {
+            _killSwitch.ThrowIfCancelled();
+            uint msgDown = (i == 1 && dblMsg != 0) ? dblMsg : downMsg;
+            NativeMethods.PostMessage(child, msgDown, (IntPtr)wParamDown, lParam);
+            Thread.Sleep(15);
+            NativeMethods.PostMessage(child, upMsg, IntPtr.Zero, lParam);
+            if (i < count - 1) Thread.Sleep(30);
+        }
+
+        Thread.Sleep(55);
+    }
+
+    public void BackgroundDrag(IntPtr targetWindow, int fromX, int fromY, int toX, int toY, string button = "left")
+    {
+        _killSwitch.ThrowIfCancelled();
+        SafetyGuard.EnsureWindowAllowed(targetWindow);
+
+        IntPtr child = DeepestChildAtScreenPoint(targetWindow, fromX, fromY);
+        _lastBgTarget[targetWindow.ToInt64()] = child;
+
+        var p1 = new NativeMethods.POINT { X = fromX, Y = fromY };
+        var p2 = new NativeMethods.POINT { X = toX, Y = toY };
+        NativeMethods.ScreenToClient(child, ref p1);
+        NativeMethods.ScreenToClient(child, ref p2);
+
+        var (downMsg, upMsg, _, wParamDown) = ResolveBgMouseButton(button);
+        NativeMethods.PostMessage(child, NativeMethods.WM_MOUSEMOVE, IntPtr.Zero, MakeLParam(p1.X, p1.Y));
+        NativeMethods.PostMessage(child, downMsg, (IntPtr)wParamDown, MakeLParam(p1.X, p1.Y));
+        Thread.Sleep(25);
+
+        const int steps = 12;
+        for (int i = 1; i <= steps; i++)
+        {
+            if (_killSwitch.IsCancelled)
+            {
+                NativeMethods.PostMessage(child, upMsg, IntPtr.Zero, MakeLParam(p2.X, p2.Y));
+                _killSwitch.ThrowIfCancelled();
+            }
+            double t = (double)i / steps;
+            int ix = p1.X + (int)Math.Round((p2.X - p1.X) * t);
+            int iy = p1.Y + (int)Math.Round((p2.Y - p1.Y) * t);
+            NativeMethods.PostMessage(child, NativeMethods.WM_MOUSEMOVE, (IntPtr)wParamDown, MakeLParam(ix, iy));
+            Thread.Sleep(10);
+        }
+
+        NativeMethods.PostMessage(child, upMsg, IntPtr.Zero, MakeLParam(p2.X, p2.Y));
+        Thread.Sleep(60);
+    }
+
+    public void BackgroundScrollAt(IntPtr targetWindow, int screenX, int screenY, int scrollX, int scrollY)
+    {
+        _killSwitch.ThrowIfCancelled();
+        SafetyGuard.EnsureWindowAllowed(targetWindow);
+
+        IntPtr child = DeepestChildAtScreenPoint(targetWindow, screenX, screenY);
+        // WM_MOUSEWHEEL lParam is in SCREEN coordinates!
+        IntPtr lParam = MakeLParam(screenX, screenY);
+
+        if (scrollY != 0)
+        {
+            int delta = -scrollY;
+            IntPtr wParam = (IntPtr)((delta << 16) & unchecked((int)0xFFFF0000));
+            NativeMethods.PostMessage(child, NativeMethods.WM_MOUSEWHEEL, wParam, lParam);
+        }
+        if (scrollX != 0)
+        {
+            IntPtr wParam = (IntPtr)((scrollX << 16) & unchecked((int)0xFFFF0000));
+            NativeMethods.PostMessage(child, NativeMethods.WM_MOUSEHWHEEL, wParam, lParam);
+        }
+
+        Thread.Sleep(60);
+    }
+
+    public void BackgroundPressKey(IntPtr targetWindow, string keySpec)
+    {
+        _killSwitch.ThrowIfCancelled();
+        SafetyGuard.EnsureWindowAllowed(targetWindow);
+        SafetyGuard.EnsureKeyChordAllowed(keySpec);
+
+        IntPtr target = ResolveBackgroundTextTarget(targetWindow);
+        var tokens = keySpec.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (tokens.Length == 0) throw new ArgumentException("Empty key specification.");
+
+        var keys = tokens.Select(ResolveKey).ToList();
+        bool hasAlt = tokens.Any(t => t.Equals("alt", StringComparison.OrdinalIgnoreCase) || t.Equals("alt_l", StringComparison.OrdinalIgnoreCase) || t.Equals("alt_r", StringComparison.OrdinalIgnoreCase));
+        uint downMsg = hasAlt ? NativeMethods.WM_SYSKEYDOWN_MSG : NativeMethods.WM_KEYDOWN_MSG;
+        uint upMsg = hasAlt ? NativeMethods.WM_SYSKEYUP_MSG : NativeMethods.WM_KEYUP_MSG;
+
+        foreach (var k in keys)
+        {
+            uint scan = NativeMethods.MapVirtualKey(k.Vk, NativeMethods.MAPVK_VK_TO_VSC);
+            IntPtr lParamDown = (IntPtr)(1 | ((int)scan << 16) | (k.Extended ? (1 << 24) : 0));
+            NativeMethods.PostMessage(target, downMsg, (IntPtr)k.Vk, lParamDown);
+        }
+        Thread.Sleep(15);
+        for (int i = keys.Count - 1; i >= 0; i--)
+        {
+            var k = keys[i];
+            uint scan = NativeMethods.MapVirtualKey(k.Vk, NativeMethods.MAPVK_VK_TO_VSC);
+            IntPtr lParamUp = (IntPtr)(1 | ((int)scan << 16) | (k.Extended ? (1 << 24) : 0) | (1 << 30) | unchecked((int)(1u << 31)));
+            NativeMethods.PostMessage(target, upMsg, (IntPtr)k.Vk, lParamUp);
+        }
+
+        Thread.Sleep(45);
+    }
+
+    public void BackgroundTypeText(IntPtr targetWindow, string text)
+    {
+        _killSwitch.ThrowIfCancelled();
+        SafetyGuard.EnsureWindowAllowed(targetWindow);
+
+        if (string.IsNullOrEmpty(text)) return;
+        IntPtr target = ResolveBackgroundTextTarget(targetWindow);
+
+        foreach (char ch in text)
+        {
+            _killSwitch.ThrowIfCancelled();
+            if (ch == '\r') continue;
+            if (ch == '\n')
+            {
+                NativeMethods.PostMessage(target, NativeMethods.WM_KEYDOWN_MSG, (IntPtr)0x0D, (IntPtr)1);
+                NativeMethods.PostMessage(target, NativeMethods.WM_KEYUP_MSG, (IntPtr)0x0D, (IntPtr)unchecked((int)0xC0000001));
+                continue;
+            }
+            NativeMethods.PostMessage(target, NativeMethods.WM_CHAR, (IntPtr)ch, (IntPtr)1);
+        }
+
+        Thread.Sleep(50);
+    }
+
+    public void BackgroundPaste(IntPtr targetWindow, string text, string format = "text")
+    {
+        _killSwitch.ThrowIfCancelled();
+        SafetyGuard.EnsureWindowAllowed(targetWindow);
+
+        _uiDispatcher.Invoke(() =>
+        {
+            if (format.Equals("html", StringComparison.OrdinalIgnoreCase))
+            {
+                var data = new System.Windows.DataObject();
+                data.SetData(System.Windows.DataFormats.Html, FormatCfHtml(text));
+                data.SetData(System.Windows.DataFormats.UnicodeText, text);
+                System.Windows.Clipboard.SetDataObject(data, true);
+            }
+            else
+            {
+                System.Windows.Clipboard.SetText(text);
+            }
+        });
+
+        IntPtr target = ResolveBackgroundTextTarget(targetWindow);
+        NativeMethods.PostMessage(target, NativeMethods.WM_PASTE, IntPtr.Zero, IntPtr.Zero);
+        Thread.Sleep(60);
+    }
+
+    public void RunWithOptionalFocusRestore(IntPtr targetWindow, bool restoreFocus, Action action)
+    {
+        IntPtr prevFg = restoreFocus ? NativeMethods.GetForegroundWindow() : IntPtr.Zero;
+        NativeMethods.POINT prevCursor = default;
+        bool hasCursor = restoreFocus && NativeMethods.GetCursorPos(out prevCursor);
+        try
+        {
+            action();
+        }
+        finally
+        {
+            if (restoreFocus)
+            {
+                if (hasCursor) NativeMethods.SetCursorPos(prevCursor.X, prevCursor.Y);
+                if (prevFg != IntPtr.Zero && prevFg != targetWindow && NativeMethods.IsWindow(prevFg))
+                {
+                    WindowDiscovery.RestoreForegroundQuietly(prevFg);
+                }
+            }
+        }
+    }
+
+    private IntPtr ResolveBackgroundTextTarget(IntPtr rootWindow)
+    {
+        if (_lastBgTarget.TryGetValue(rootWindow.ToInt64(), out IntPtr cached) &&
+            cached != IntPtr.Zero &&
+            NativeMethods.IsWindow(cached))
+        {
+            return cached;
+        }
+
+        IntPtr editable = FindEditableChildHwnd(rootWindow);
+        return editable != IntPtr.Zero ? editable : rootWindow;
+    }
+
+    private static IntPtr DeepestChildAtScreenPoint(IntPtr root, int sx, int sy)
+    {
+        IntPtr cur = root;
+        for (int depth = 0; depth < 16; depth++)
+        {
+            var pt = new NativeMethods.POINT { X = sx, Y = sy };
+            if (!NativeMethods.ScreenToClient(cur, ref pt)) break;
+            IntPtr child = NativeMethods.ChildWindowFromPointEx(
+                cur,
+                pt,
+                NativeMethods.CWP_SKIPINVISIBLE | NativeMethods.CWP_SKIPDISABLED);
+            if (child == IntPtr.Zero || child == cur) break;
+            cur = child;
+        }
+        return cur;
+    }
+
+    private static IntPtr FindEditableChildHwnd(IntPtr parent)
+    {
+        IntPtr found = IntPtr.Zero;
+        NativeMethods.EnumChildWindows(parent, (h, _) =>
+        {
+            if (!NativeMethods.IsWindowVisible(h)) return true;
+            string cls = NativeMethods.GetWindowClass(h);
+            if (cls.Equals("Edit", StringComparison.OrdinalIgnoreCase) ||
+                cls.Contains("RichEdit", StringComparison.OrdinalIgnoreCase) ||
+                cls.Contains("Scintilla", StringComparison.OrdinalIgnoreCase) ||
+                cls.Contains("Chrome_RenderWidgetHostHWND", StringComparison.OrdinalIgnoreCase))
+            {
+                found = h;
+                return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+
+    private static IntPtr MakeLParam(int low, int high) =>
+        (IntPtr)(((high & 0xFFFF) << 16) | (low & 0xFFFF));
+
+    private static (uint Down, uint Up, uint Dbl, int WParam) ResolveBgMouseButton(string button) =>
+        button.Trim().ToLowerInvariant() switch
+        {
+            "left" or "l" => (NativeMethods.WM_LBUTTONDOWN, NativeMethods.WM_LBUTTONUP, NativeMethods.WM_LBUTTONDBLCLK, NativeMethods.MK_LBUTTON),
+            "right" or "r" => (NativeMethods.WM_RBUTTONDOWN, NativeMethods.WM_RBUTTONUP, NativeMethods.WM_RBUTTONDBLCLK, NativeMethods.MK_RBUTTON),
+            "middle" or "m" => (NativeMethods.WM_MBUTTONDOWN, NativeMethods.WM_MBUTTONUP, 0, NativeMethods.MK_MBUTTON),
+            _ => throw new ArgumentException($"Unsupported mouse button '{button}'. Use left, right, or middle.")
+        };
 
     public void ClickAt(IntPtr targetWindow, int screenX, int screenY, string button = "left", int clickCount = 1)
     {

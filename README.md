@@ -130,6 +130,7 @@ await app.getAXStateAndScreenshot();
 ### Environment Variables
 | Variable | Default | Description |
 | :--- | :--- | :--- |
+| `AGY_CUA_MODE` | `background` | Runs **in the background by default** without stealing focus or moving the user's mouse (UIA/`AXUIElement` patterns + `PrintWindow`/`ScreenCaptureKit` + `PostMessage`/`CGEvent.postToPid`). Set to `foreground` to force foreground input globally, or pass `{ foreground: true }` per call (automatically restores cursor & active window). |
 | `AGY_CUA_OVERLAY` | `1` | Set to `0` to disable the floating pill & target border overlay. |
 | `AGY_CUA_ALLOW_SELF` | `0` | Set to `1` to allow targeting Antigravity itself (blocked by default). |
 | `AGY_CUA_HELPER_PATH` | auto | Override the path to `WinCuaHelper.exe` or `MacCuaHelper`. |

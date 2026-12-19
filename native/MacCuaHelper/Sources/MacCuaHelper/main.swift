@@ -118,17 +118,18 @@ final class MacCuaHost {
         case "launch_app":
             try killSwitch.throwIfCancelled()
             let appSpec = try reqString(params, "app")
+            let bg = isBackgroundCall(params)
             killSwitch.arm()
-            overlay.showActive(detail: "Launching \(appSpec)")
-            try WindowDiscovery.launchApp(appSpec)
-            return ["ok": true]
+            overlay.showActive(detail: "Launching \(appSpec)", isBackground: bg)
+            try WindowDiscovery.launchApp(appSpec, background: bg)
+            return ["ok": true, "background": bg]
 
         case "activate_window":
             try killSwitch.throwIfCancelled()
             let wid = try reqWindowId(params)
             let win = try WindowDiscovery.getWindow(windowId: wid)
             killSwitch.arm()
-            overlay.showActive(detail: "Activating \(win.processName)", targetBounds: win.bounds)
+            overlay.showActive(detail: "Activating \(win.processName)", targetBounds: win.bounds, isBackground: false, targetIsForeground: true)
             try WindowDiscovery.activateWindow(win)
             return ["ok": true]
 
@@ -143,7 +144,7 @@ final class MacCuaHost {
             let quality = (params["quality"] as? Int) ?? 74
 
             killSwitch.arm()
-            overlay.showActive(detail: "Inspecting \(win.processName)", targetBounds: win.bounds)
+            overlay.showActive(detail: "Inspecting \(win.processName)", targetBounds: win.bounds, isBackground: true, targetIsForeground: win.isForeground)
 
             let ax: AccessibilityStateDto? = includeText ? try axEngine.captureTree(for: win) : nil
             let shots: [ScreenshotDto] = includeScreenshot
@@ -159,9 +160,17 @@ final class MacCuaHost {
             let button = (params["mouse_button"] as? String) ?? "left"
             let clickCount = (params["click_count"] as? Int) ?? 1
             let shotId = params["screenshotId"] as? String
+            let bg = isBackgroundCall(params)
+            let restoreFocus = (params["restore_focus"] as? Bool) ?? true
 
             killSwitch.arm()
-            overlay.showActive(detail: "Clicking in \(win.processName)", targetBounds: win.bounds)
+            overlay.showActive(detail: "Clicking in \(win.processName)", targetBounds: win.bounds, isBackground: bg, targetIsForeground: !bg || win.isForeground)
+
+            if bg && button.lowercased() == "left" && clickCount == 1 {
+                if let elemIndex = intVal(params["element_index"]), try axEngine.tryBackgroundClickElement(windowId: wid, elementIndex: elemIndex) {
+                    return ["ok": true, "mode": "ax:Press", "background": true]
+                }
+            }
 
             let point: CGPoint
             if let elemIndex = intVal(params["element_index"]) {
@@ -170,10 +179,16 @@ final class MacCuaHost {
                 let x = try reqDouble(params, "x")
                 let y = try reqDouble(params, "y")
                 point = try screenCapture.resolveCoordinates(windowId: wid, x: x, y: y, screenshotId: shotId)
+
+                if bg && button.lowercased() == "left" && clickCount == 1,
+                   let hitIdx = axEngine.findInteractiveElementAtPoint(windowId: wid, point: point),
+                   try axEngine.tryBackgroundClickElement(windowId: wid, elementIndex: hitIdx) {
+                    return ["ok": true, "screenX": Int(point.x.rounded()), "screenY": Int(point.y.rounded()), "mode": "ax:Press", "background": true]
+                }
             }
 
-            try inputInjector.clickAt(win: win, point: point, button: button, clickCount: clickCount)
-            return ["ok": true, "screenX": Int(point.x.rounded()), "screenY": Int(point.y.rounded())]
+            try inputInjector.clickAt(win: win, point: point, button: button, clickCount: clickCount, background: bg, restoreFocus: restoreFocus)
+            return ["ok": true, "screenX": Int(point.x.rounded()), "screenY": Int(point.y.rounded()), "mode": bg ? "postToPid" : "cgEvent", "background": bg]
 
         case "drag":
             try killSwitch.throwIfCancelled()
@@ -185,14 +200,16 @@ final class MacCuaHost {
             let toY = try reqDouble(params, "to_y")
             let button = (params["mouse_button"] as? String) ?? "left"
             let shotId = params["screenshotId"] as? String
+            let bg = isBackgroundCall(params)
+            let restoreFocus = (params["restore_focus"] as? Bool) ?? true
 
             killSwitch.arm()
-            overlay.showActive(detail: "Dragging in \(win.processName)", targetBounds: win.bounds)
+            overlay.showActive(detail: "Dragging in \(win.processName)", targetBounds: win.bounds, isBackground: bg, targetIsForeground: !bg || win.isForeground)
 
             let p1 = try screenCapture.resolveCoordinates(windowId: wid, x: fromX, y: fromY, screenshotId: shotId)
             let p2 = try screenCapture.resolveCoordinates(windowId: wid, x: toX, y: toY, screenshotId: shotId)
-            try inputInjector.drag(win: win, from: p1, to: p2, button: button)
-            return ["ok": true]
+            try inputInjector.drag(win: win, from: p1, to: p2, button: button, background: bg, restoreFocus: restoreFocus)
+            return ["ok": true, "background": bg]
 
         case "scroll":
             try killSwitch.throwIfCancelled()
@@ -201,9 +218,11 @@ final class MacCuaHost {
             let scrollX = intVal(params["scrollX"]) ?? 0
             let scrollY = intVal(params["scrollY"]) ?? 0
             let shotId = params["screenshotId"] as? String
+            let bg = isBackgroundCall(params)
+            let restoreFocus = (params["restore_focus"] as? Bool) ?? true
 
             killSwitch.arm()
-            overlay.showActive(detail: "Scrolling in \(win.processName)", targetBounds: win.bounds)
+            overlay.showActive(detail: "Scrolling in \(win.processName)", targetBounds: win.bounds, isBackground: bg, targetIsForeground: !bg || win.isForeground)
 
             let point: CGPoint
             if let elemIndex = intVal(params["element_index"]) {
@@ -214,30 +233,34 @@ final class MacCuaHost {
                 point = try screenCapture.resolveCoordinates(windowId: wid, x: x, y: y, screenshotId: shotId)
             }
 
-            try inputInjector.scrollAt(win: win, point: point, scrollX: scrollX, scrollY: scrollY)
-            return ["ok": true]
+            try inputInjector.scrollAt(win: win, point: point, scrollX: scrollX, scrollY: scrollY, background: bg, restoreFocus: restoreFocus)
+            return ["ok": true, "background": bg]
 
         case "press_key":
             try killSwitch.throwIfCancelled()
             let wid = try reqWindowId(params)
             let win = try WindowDiscovery.getWindow(windowId: wid)
             let key = try reqString(params, "key")
+            let bg = isBackgroundCall(params)
+            let restoreFocus = (params["restore_focus"] as? Bool) ?? true
 
             killSwitch.arm()
-            overlay.showActive(detail: "Key '\(key)' in \(win.processName)", targetBounds: win.bounds)
-            try inputInjector.pressKey(win: win, keySpec: key)
-            return ["ok": true]
+            overlay.showActive(detail: "Key '\(key)' in \(win.processName)", targetBounds: win.bounds, isBackground: bg, targetIsForeground: !bg || win.isForeground)
+            try inputInjector.pressKey(win: win, keySpec: key, background: bg, restoreFocus: restoreFocus)
+            return ["ok": true, "background": bg]
 
         case "type_text":
             try killSwitch.throwIfCancelled()
             let wid = try reqWindowId(params)
             let win = try WindowDiscovery.getWindow(windowId: wid)
             let text = try reqString(params, "text")
+            let bg = isBackgroundCall(params)
+            let restoreFocus = (params["restore_focus"] as? Bool) ?? true
 
             killSwitch.arm()
-            overlay.showActive(detail: "Typing in \(win.processName)", targetBounds: win.bounds)
-            try inputInjector.typeText(win: win, text: text)
-            return ["ok": true]
+            overlay.showActive(detail: "Typing in \(win.processName)", targetBounds: win.bounds, isBackground: bg, targetIsForeground: !bg || win.isForeground)
+            try inputInjector.typeText(win: win, text: text, background: bg, restoreFocus: restoreFocus)
+            return ["ok": true, "background": bg]
 
         case "paste":
             try killSwitch.throwIfCancelled()
@@ -245,11 +268,13 @@ final class MacCuaHost {
             let win = try WindowDiscovery.getWindow(windowId: wid)
             let text = try reqString(params, "text")
             let format = (params["format"] as? String) ?? "text"
+            let bg = isBackgroundCall(params)
+            let restoreFocus = (params["restore_focus"] as? Bool) ?? true
 
             killSwitch.arm()
-            overlay.showActive(detail: "Pasting into \(win.processName)", targetBounds: win.bounds)
-            try inputInjector.paste(win: win, text: text, format: format)
-            return ["ok": true]
+            overlay.showActive(detail: "Pasting into \(win.processName)", targetBounds: win.bounds, isBackground: bg, targetIsForeground: !bg || win.isForeground)
+            try inputInjector.paste(win: win, text: text, format: format, background: bg, restoreFocus: restoreFocus)
+            return ["ok": true, "background": bg]
 
         case "set_value":
             try killSwitch.throwIfCancelled()
@@ -257,18 +282,20 @@ final class MacCuaHost {
             let win = try WindowDiscovery.getWindow(windowId: wid)
             let elemIndex = try reqInt(params, "element_index")
             let value = try reqString(params, "value")
+            let bg = isBackgroundCall(params)
+            let restoreFocus = (params["restore_focus"] as? Bool) ?? true
 
             killSwitch.arm()
-            overlay.showActive(detail: "Setting value in \(win.processName)", targetBounds: win.bounds)
+            overlay.showActive(detail: "Setting value in \(win.processName)", targetBounds: win.bounds, isBackground: bg, targetIsForeground: !bg || win.isForeground)
 
             let usedPattern = try axEngine.trySetValue(windowId: wid, elementIndex: elemIndex, value: value)
             if !usedPattern {
                 let pt = try axEngine.getElementClickPoint(windowId: wid, elementIndex: elemIndex)
-                try inputInjector.clickAt(win: win, point: pt)
-                try inputInjector.pressKey(win: win, keySpec: "Command+a")
-                try inputInjector.typeText(win: win, text: value)
+                try inputInjector.clickAt(win: win, point: pt, background: bg, restoreFocus: false)
+                try inputInjector.pressKey(win: win, keySpec: "Command+a", background: bg, restoreFocus: false)
+                try inputInjector.typeText(win: win, text: value, background: bg, restoreFocus: restoreFocus)
             }
-            return ["ok": true, "usedPattern": usedPattern]
+            return ["ok": true, "usedPattern": usedPattern, "background": bg]
 
         case "perform_secondary_action":
             try killSwitch.throwIfCancelled()
@@ -278,9 +305,9 @@ final class MacCuaHost {
             let action = try reqString(params, "action")
 
             killSwitch.arm()
-            overlay.showActive(detail: "\(action) in \(win.processName)", targetBounds: win.bounds)
+            overlay.showActive(detail: "\(action) in \(win.processName)", targetBounds: win.bounds, isBackground: true, targetIsForeground: win.isForeground)
             try axEngine.performSecondaryAction(windowId: wid, elementIndex: elemIndex, action: action)
-            return ["ok": true]
+            return ["ok": true, "background": true]
 
         default:
             throw CuaError("Unknown RPC method '\(method)'.")
@@ -327,6 +354,12 @@ final class MacCuaHost {
                 }
             }
         }
+    }
+
+    private func isBackgroundCall(_ p: [String: Any]) -> Bool {
+        if let fg = p["foreground"] as? Bool { return !fg }
+        if let bg = p["background"] as? Bool { return bg }
+        return ProcessInfo.processInfo.environment["AGY_CUA_MODE"]?.lowercased() != "foreground"
     }
 
     private func reqWindowId(_ p: [String: Any]) throws -> Int64 {

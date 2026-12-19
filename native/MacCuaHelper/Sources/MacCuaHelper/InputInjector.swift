@@ -63,64 +63,73 @@ final class InputInjector {
         self.killSwitch = killSwitch
     }
 
-    func clickAt(win: WindowDto, point: CGPoint, button: String = "left", clickCount: Int = 1) throws {
+    func clickAt(win: WindowDto, point: CGPoint, button: String = "left", clickCount: Int = 1, background: Bool = true, restoreFocus: Bool = true) throws {
         try killSwitch.throwIfCancelled()
         try AxEngine.ensureAccessibilityPermission()
-        try WindowDiscovery.activateWindow(win)
+
+        let prevApp = (!background && restoreFocus) ? NSWorkspace.shared.frontmostApplication : nil
+        if !background { try WindowDiscovery.activateWindow(win) }
+        defer { restorePreviousApp(prevApp, targetPid: win.pid) }
 
         let (downType, upType, cgButton) = try resolveMouseButton(button)
-        postMouse(type: .mouseMoved, point: point, button: cgButton, clickState: 0)
+        postMouse(type: .mouseMoved, point: point, button: cgButton, clickState: 0, pid: background ? win.pid : nil)
         Thread.sleep(forTimeInterval: 0.015)
 
         let count = min(max(clickCount, 1), 3)
         for i in 1...count {
             try killSwitch.throwIfCancelled()
-            postMouse(type: downType, point: point, button: cgButton, clickState: Int64(i))
+            postMouse(type: downType, point: point, button: cgButton, clickState: Int64(i), pid: background ? win.pid : nil)
             Thread.sleep(forTimeInterval: 0.015)
-            postMouse(type: upType, point: point, button: cgButton, clickState: Int64(i))
+            postMouse(type: upType, point: point, button: cgButton, clickState: Int64(i), pid: background ? win.pid : nil)
             if i < count { Thread.sleep(forTimeInterval: 0.035) }
         }
         Thread.sleep(forTimeInterval: 0.055)
     }
 
-    func drag(win: WindowDto, from: CGPoint, to: CGPoint, button: String = "left") throws {
+    func drag(win: WindowDto, from: CGPoint, to: CGPoint, button: String = "left", background: Bool = true, restoreFocus: Bool = true) throws {
         try killSwitch.throwIfCancelled()
         try AxEngine.ensureAccessibilityPermission()
-        try WindowDiscovery.activateWindow(win)
+
+        let prevApp = (!background && restoreFocus) ? NSWorkspace.shared.frontmostApplication : nil
+        if !background { try WindowDiscovery.activateWindow(win) }
+        defer { restorePreviousApp(prevApp, targetPid: win.pid) }
 
         let (downType, upType, cgButton) = try resolveMouseButton(button)
         let dragType: CGEventType = (cgButton == .right) ? .rightMouseDragged : (cgButton == .center ? .otherMouseDragged : .leftMouseDragged)
+        let targetPid: pid_t? = background ? win.pid : nil
 
-        postMouse(type: .mouseMoved, point: from, button: cgButton, clickState: 0)
+        postMouse(type: .mouseMoved, point: from, button: cgButton, clickState: 0, pid: targetPid)
         Thread.sleep(forTimeInterval: 0.02)
-        postMouse(type: downType, point: from, button: cgButton, clickState: 1)
+        postMouse(type: downType, point: from, button: cgButton, clickState: 1, pid: targetPid)
         Thread.sleep(forTimeInterval: 0.03)
 
         let steps = 14
         for i in 1...steps {
             if killSwitch.isCancelled {
-                postMouse(type: upType, point: to, button: cgButton, clickState: 1)
+                postMouse(type: upType, point: to, button: cgButton, clickState: 1, pid: targetPid)
                 try killSwitch.throwIfCancelled()
             }
             let t = CGFloat(i) / CGFloat(steps)
             let pt = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
-            postMouse(type: dragType, point: pt, button: cgButton, clickState: 1)
+            postMouse(type: dragType, point: pt, button: cgButton, clickState: 1, pid: targetPid)
             Thread.sleep(forTimeInterval: 0.012)
         }
 
-        postMouse(type: upType, point: to, button: cgButton, clickState: 1)
+        postMouse(type: upType, point: to, button: cgButton, clickState: 1, pid: targetPid)
         Thread.sleep(forTimeInterval: 0.08)
     }
 
-    func scrollAt(win: WindowDto, point: CGPoint, scrollX: Int, scrollY: Int) throws {
+    func scrollAt(win: WindowDto, point: CGPoint, scrollX: Int, scrollY: Int, background: Bool = true, restoreFocus: Bool = true) throws {
         try killSwitch.throwIfCancelled()
         try AxEngine.ensureAccessibilityPermission()
-        try WindowDiscovery.activateWindow(win)
 
-        postMouse(type: .mouseMoved, point: point, button: .left, clickState: 0)
+        let prevApp = (!background && restoreFocus) ? NSWorkspace.shared.frontmostApplication : nil
+        if !background { try WindowDiscovery.activateWindow(win) }
+        defer { restorePreviousApp(prevApp, targetPid: win.pid) }
+
+        postMouse(type: .mouseMoved, point: point, button: .left, clickState: 0, pid: background ? win.pid : nil)
         Thread.sleep(forTimeInterval: 0.015)
 
-        // Positive scrollY scrolls down (negative wheel delta on macOS)
         let src = CGEventSource(stateID: .hidSystemState)
         if let ev = CGEvent(
             scrollWheelEvent2Source: src,
@@ -131,16 +140,19 @@ final class InputInjector {
             wheel3: 0
         ) {
             ev.setIntegerValueField(.eventSourceUserData, value: EscapeKillSwitch.injectedMagicTag)
-            ev.post(tap: .cghidEventTap)
+            postEvent(ev, pid: background ? win.pid : nil)
         }
         Thread.sleep(forTimeInterval: 0.08)
     }
 
-    func pressKey(win: WindowDto, keySpec: String) throws {
+    func pressKey(win: WindowDto, keySpec: String, background: Bool = true, restoreFocus: Bool = true) throws {
         try killSwitch.throwIfCancelled()
         try AxEngine.ensureAccessibilityPermission()
         try SafetyGuard.ensureKeyChordAllowed(keySpec)
-        try WindowDiscovery.activateWindow(win)
+
+        let prevApp = (!background && restoreFocus) ? NSWorkspace.shared.frontmostApplication : nil
+        if !background { try WindowDiscovery.activateWindow(win) }
+        defer { restorePreviousApp(prevApp, targetPid: win.pid) }
 
         let tokens = keySpec
             .split(separator: "+")
@@ -181,16 +193,19 @@ final class InputInjector {
         up.flags = flags
         down.setIntegerValueField(.eventSourceUserData, value: EscapeKillSwitch.injectedMagicTag)
         up.setIntegerValueField(.eventSourceUserData, value: EscapeKillSwitch.injectedMagicTag)
-        down.post(tap: .cghidEventTap)
+        postEvent(down, pid: background ? win.pid : nil)
         Thread.sleep(forTimeInterval: 0.015)
-        up.post(tap: .cghidEventTap)
+        postEvent(up, pid: background ? win.pid : nil)
         Thread.sleep(forTimeInterval: 0.045)
     }
 
-    func typeText(win: WindowDto, text: String) throws {
+    func typeText(win: WindowDto, text: String, background: Bool = true, restoreFocus: Bool = true) throws {
         try killSwitch.throwIfCancelled()
         try AxEngine.ensureAccessibilityPermission()
-        try WindowDiscovery.activateWindow(win)
+
+        let prevApp = (!background && restoreFocus) ? NSWorkspace.shared.frontmostApplication : nil
+        if !background { try WindowDiscovery.activateWindow(win) }
+        defer { restorePreviousApp(prevApp, targetPid: win.pid) }
 
         if text.isEmpty { return }
         let src = CGEventSource(stateID: .hidSystemState)
@@ -209,8 +224,8 @@ final class InputInjector {
                 up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
                 down.setIntegerValueField(.eventSourceUserData, value: EscapeKillSwitch.injectedMagicTag)
                 up.setIntegerValueField(.eventSourceUserData, value: EscapeKillSwitch.injectedMagicTag)
-                down.post(tap: .cghidEventTap)
-                up.post(tap: .cghidEventTap)
+                postEvent(down, pid: background ? win.pid : nil)
+                postEvent(up, pid: background ? win.pid : nil)
             }
             idx = end
             if idx < utf16.count { Thread.sleep(forTimeInterval: 0.008) }
@@ -218,10 +233,13 @@ final class InputInjector {
         Thread.sleep(forTimeInterval: 0.045)
     }
 
-    func paste(win: WindowDto, text: String, format: String = "text") throws {
+    func paste(win: WindowDto, text: String, format: String = "text", background: Bool = true, restoreFocus: Bool = true) throws {
         try killSwitch.throwIfCancelled()
         try AxEngine.ensureAccessibilityPermission()
-        try WindowDiscovery.activateWindow(win)
+
+        let prevApp = (!background && restoreFocus) ? NSWorkspace.shared.frontmostApplication : nil
+        if !background { try WindowDiscovery.activateWindow(win) }
+        defer { restorePreviousApp(prevApp, targetPid: win.pid) }
 
         DispatchQueue.main.sync {
             let pb = NSPasteboard.general
@@ -233,7 +251,7 @@ final class InputInjector {
         }
 
         Thread.sleep(forTimeInterval: 0.03)
-        try pressKey(win: win, keySpec: "Command+v")
+        try pressKey(win: win, keySpec: "Command+v", background: background, restoreFocus: false)
         Thread.sleep(forTimeInterval: 0.08)
     }
 
@@ -247,7 +265,7 @@ final class InputInjector {
         }
     }
 
-    private func postMouse(type: CGEventType, point: CGPoint, button: CGMouseButton, clickState: Int64) {
+    private func postMouse(type: CGEventType, point: CGPoint, button: CGMouseButton, clickState: Int64, pid: pid_t?) {
         let src = CGEventSource(stateID: .hidSystemState)
         guard let ev = CGEvent(mouseEventSource: src, mouseType: type, mouseCursorPosition: point, mouseButton: button) else {
             return
@@ -256,6 +274,23 @@ final class InputInjector {
             ev.setIntegerValueField(.mouseEventClickState, value: clickState)
         }
         ev.setIntegerValueField(.eventSourceUserData, value: EscapeKillSwitch.injectedMagicTag)
-        ev.post(tap: .cghidEventTap)
+        postEvent(ev, pid: pid)
+    }
+
+    private func postEvent(_ ev: CGEvent, pid: pid_t?) {
+        if let targetPid = pid {
+            ev.postToPid(targetPid)
+        } else {
+            ev.post(tap: .cghidEventTap)
+        }
+    }
+
+    private func restorePreviousApp(_ prevApp: NSRunningApplication?, targetPid: pid_t) {
+        guard let prev = prevApp, prev.processIdentifier != targetPid else { return }
+        if #available(macOS 14.0, *) {
+            prev.activate()
+        } else {
+            prev.activate(options: [.activateIgnoringOtherApps])
+        }
     }
 }

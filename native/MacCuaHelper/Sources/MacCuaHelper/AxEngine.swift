@@ -245,6 +245,38 @@ final class AxEngine {
         return CGPoint(x: rect.midX, y: rect.midY)
     }
 
+    func tryBackgroundClickElement(windowId: Int64, elementIndex: Int) throws -> Bool {
+        let entry = try getIndexedElement(windowId: windowId, elementIndex: elementIndex)
+        let err = AXUIElementPerformAction(entry.element, kAXPressAction as CFString)
+        if err == .success {
+            Thread.sleep(forTimeInterval: 0.06)
+            return true
+        }
+        return false
+    }
+
+    func findInteractiveElementAtPoint(windowId: Int64, point: CGPoint) -> Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let map = elementCache[windowId] else { return nil }
+
+        var bestIdx: Int?
+        var bestArea = CGFloat.greatestFiniteMagnitude
+        for (idx, entry) in map {
+            if idx == 1 || entry.actions.isEmpty { continue }
+            let r = entry.bounds
+            if r.isNull || r.width <= 0 || r.height <= 0 { continue }
+            if r.contains(point) {
+                let area = r.width * r.height
+                if area < bestArea {
+                    bestArea = area
+                    bestIdx = idx
+                }
+            }
+        }
+        return bestIdx
+    }
+
     func trySetValue(windowId: Int64, elementIndex: Int, value: String) throws -> Bool {
         let entry = try getIndexedElement(windowId: windowId, elementIndex: elementIndex)
         let err = AXUIElementSetAttributeValue(entry.element, kAXValueAttribute as CFString, value as CFTypeRef)
