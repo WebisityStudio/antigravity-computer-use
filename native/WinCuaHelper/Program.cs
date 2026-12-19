@@ -10,6 +10,7 @@ internal static class Program
 {
     private const string ControlPipeName = "antigravity-cua-control";
     private static readonly object StdoutLock = new();
+    private static IntPtr _lastUserForeground = IntPtr.Zero;
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -146,6 +147,7 @@ internal static class Program
             case "turn_ended":
                 killSwitch.Disarm();
                 killSwitch.ResetCancellation();
+                _lastUserForeground = IntPtr.Zero;
                 overlay.Hide();
                 return new { ok = true };
 
@@ -207,6 +209,7 @@ internal static class Program
                 int quality = GetInt(p, "quality", 74);
 
                 SafetyGuard.EnsureWindowAllowed(hwnd);
+                IntPtr userFg = CaptureUserForeground(hwnd);
                 killSwitch.Arm();
                 overlay.ShowActive($"Inspecting {ShortTitle(hwnd)}", hwnd, isBackground: true);
 
@@ -218,6 +221,7 @@ internal static class Program
                 List<ScreenshotDto> shots = includeScreenshot
                     ? capture.CaptureWindowAndPopups(hwnd, maxWidth, format, quality)
                     : new List<ScreenshotDto>();
+                GuardBackgroundFocus(hwnd, userFg);
 
                 return new WindowStateDto
                 {
@@ -239,12 +243,15 @@ internal static class Program
                 bool bg = IsBackgroundCall(p);
                 bool restoreFocus = GetBool(p, "restore_focus", defaultValue: true);
 
+                IntPtr fgBeforeClick = bg ? CaptureUserForeground(hwnd) : IntPtr.Zero;
                 killSwitch.Arm();
                 overlay.ShowActive($"Clicking in {ShortTitle(hwnd)}", hwnd, bg);
 
-                // In background mode, prefer zero-focus UIA patterns first (Invoke / Toggle / Select / Expand)
-                IntPtr fgBeforeClick = bg ? NativeMethods.GetForegroundWindow() : IntPtr.Zero;
-                if (bg && button.Equals("left", StringComparison.OrdinalIgnoreCase) && clickCount == 1)
+                // On native Win32/UWP/WPF apps, UIA Invoke/Toggle/Select runs silently in background.
+                // On Chromium/WebView2/Electron windows, Chromium's InvokePattern calls SetFocus() and steals foreground,
+                // so prefer non-activating PostMessage mouse input instead!
+                bool isChromium = bg && WindowDiscovery.IsChromiumOrWebViewWindow(hwnd);
+                if (bg && !isChromium && button.Equals("left", StringComparison.OrdinalIgnoreCase) && clickCount == 1)
                 {
                     if (elemIndex.HasValue && uia.TryBackgroundClickElement(windowId, elemIndex.Value, out string uiaMethod))
                     {
@@ -265,8 +272,7 @@ internal static class Program
                     double y = GetRequiredDouble(p, "y");
                     (sx, sy, resolvedWin) = capture.ResolveCoordinates(windowId, x, y, shotId);
 
-                    // Even for coordinate clicks in background mode, if the point hits a cached interactive UIA element, invoke via UIA cleanly!
-                    if (bg && button.Equals("left", StringComparison.OrdinalIgnoreCase) && clickCount == 1)
+                    if (bg && !isChromium && button.Equals("left", StringComparison.OrdinalIgnoreCase) && clickCount == 1)
                     {
                         int? hitIdx = uia.FindInteractiveElementAtPoint(windowId, sx, sy);
                         if (hitIdx.HasValue && uia.TryBackgroundClickElement(windowId, hitIdx.Value, out string uiaMethod))
@@ -305,6 +311,7 @@ internal static class Program
                 bool bg = IsBackgroundCall(p);
                 bool restoreFocus = GetBool(p, "restore_focus", defaultValue: true);
 
+                IntPtr fgBefore = bg ? CaptureUserForeground(hwnd) : IntPtr.Zero;
                 killSwitch.Arm();
                 overlay.ShowActive($"Dragging in {ShortTitle(hwnd)}", hwnd, bg);
 
@@ -313,6 +320,7 @@ internal static class Program
                 if (bg)
                 {
                     input.BackgroundDrag(resolvedWin, sx1, sy1, sx2, sy2, button);
+                    GuardBackgroundFocus(hwnd, fgBefore);
                     return new { ok = true, background = true };
                 }
 
@@ -335,11 +343,13 @@ internal static class Program
                 bool bg = IsBackgroundCall(p);
                 bool restoreFocus = GetBool(p, "restore_focus", defaultValue: true);
 
+                IntPtr fgBefore = bg ? CaptureUserForeground(hwnd) : IntPtr.Zero;
                 killSwitch.Arm();
                 overlay.ShowActive($"Scrolling in {ShortTitle(hwnd)}", hwnd, bg);
 
-                if (bg && elemIndex.HasValue && uia.TryBackgroundScrollElement(windowId, elemIndex.Value, scrollX, scrollY))
+                if (bg && !WindowDiscovery.IsChromiumOrWebViewWindow(hwnd) && elemIndex.HasValue && uia.TryBackgroundScrollElement(windowId, elemIndex.Value, scrollX, scrollY))
                 {
+                    GuardBackgroundFocus(hwnd, fgBefore);
                     return new { ok = true, mode = "uia:Scroll", background = true };
                 }
 
@@ -359,6 +369,7 @@ internal static class Program
                 if (bg)
                 {
                     input.BackgroundScrollAt(resolvedWin, sx, sy, scrollX, scrollY);
+                    GuardBackgroundFocus(hwnd, fgBefore);
                     return new { ok = true, mode = "postMessage", background = true };
                 }
 
@@ -382,7 +393,7 @@ internal static class Program
                 overlay.ShowActive($"Key '{key}' in {ShortTitle(hwnd)}", hwnd, bg);
                 if (bg)
                 {
-                    IntPtr fgBefore = NativeMethods.GetForegroundWindow();
+                    IntPtr fgBefore = CaptureUserForeground(hwnd);
                     input.BackgroundPressKey(hwnd, key);
                     GuardBackgroundFocus(hwnd, fgBefore);
                     return new { ok = true, background = true };
@@ -408,7 +419,7 @@ internal static class Program
                 overlay.ShowActive($"Typing in {ShortTitle(hwnd)}", hwnd, bg);
                 if (bg)
                 {
-                    IntPtr fgBefore = NativeMethods.GetForegroundWindow();
+                    IntPtr fgBefore = CaptureUserForeground(hwnd);
                     input.BackgroundTypeText(hwnd, text);
                     GuardBackgroundFocus(hwnd, fgBefore);
                     return new { ok = true, background = true };
@@ -435,7 +446,9 @@ internal static class Program
                 overlay.ShowActive($"Pasting into {ShortTitle(hwnd)}", hwnd, bg);
                 if (bg)
                 {
+                    IntPtr fgBefore = CaptureUserForeground(hwnd);
                     input.BackgroundPaste(hwnd, text, format);
+                    GuardBackgroundFocus(hwnd, fgBefore);
                     return new { ok = true, background = true };
                 }
 
@@ -456,6 +469,7 @@ internal static class Program
                 bool bg = IsBackgroundCall(p);
                 bool restoreFocus = GetBool(p, "restore_focus", defaultValue: true);
 
+                IntPtr fgBefore = bg ? CaptureUserForeground(hwnd) : IntPtr.Zero;
                 killSwitch.Arm();
                 overlay.ShowActive($"Setting value in {ShortTitle(hwnd)}", hwnd, bg);
 
@@ -478,6 +492,7 @@ internal static class Program
                         });
                     }
                 }
+                if (bg) GuardBackgroundFocus(hwnd, fgBefore);
                 return new { ok = true, usedPattern, background = bg };
             }
 
@@ -491,7 +506,7 @@ internal static class Program
 
                 killSwitch.Arm();
                 overlay.ShowActive($"{action} in {ShortTitle(hwnd)}", hwnd, isBackground: true);
-                IntPtr fgBeforeAct = NativeMethods.GetForegroundWindow();
+                IntPtr fgBeforeAct = CaptureUserForeground(hwnd);
                 uia.PerformSecondaryAction(windowId, elemIndex, action);
                 GuardBackgroundFocus(hwnd, fgBeforeAct);
                 return new { ok = true, background = true };
@@ -540,13 +555,32 @@ internal static class Program
         }
     }
 
+    private static IntPtr CaptureUserForeground(IntPtr targetWindow)
+    {
+        IntPtr cur = NativeMethods.GetForegroundWindow();
+        if (cur != IntPtr.Zero && cur != targetWindow && NativeMethods.IsWindow(cur))
+        {
+            _lastUserForeground = cur;
+            return cur;
+        }
+        if (_lastUserForeground != IntPtr.Zero && _lastUserForeground != targetWindow && NativeMethods.IsWindow(_lastUserForeground))
+        {
+            return _lastUserForeground;
+        }
+        return IntPtr.Zero;
+    }
+
     private static void GuardBackgroundFocus(IntPtr targetWindow, IntPtr prevForeground)
     {
-        if (prevForeground == IntPtr.Zero || prevForeground == targetWindow) return;
+        IntPtr rightful = (prevForeground != IntPtr.Zero && prevForeground != targetWindow)
+            ? prevForeground
+            : _lastUserForeground;
+        if (rightful == IntPtr.Zero || rightful == targetWindow || !NativeMethods.IsWindow(rightful)) return;
+
         IntPtr curFg = NativeMethods.GetForegroundWindow();
         if (curFg == targetWindow)
         {
-            WindowDiscovery.SendWindowToBackground(targetWindow, prevForeground);
+            WindowDiscovery.SendWindowToBackground(targetWindow, rightful);
         }
     }
 

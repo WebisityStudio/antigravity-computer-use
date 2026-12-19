@@ -442,15 +442,78 @@ internal static class WindowDiscovery
         }
     }
 
+    public static bool IsChromiumOrWebViewWindow(IntPtr hWnd)
+    {
+        if (hWnd == IntPtr.Zero || !NativeMethods.IsWindow(hWnd)) return false;
+        string cls = NativeMethods.GetWindowClass(hWnd);
+        if (cls.StartsWith("Chrome_WidgetWin", StringComparison.OrdinalIgnoreCase)) return true;
+
+        bool hasChromeChild = false;
+        NativeMethods.EnumChildWindows(hWnd, (child, _) =>
+        {
+            string c = NativeMethods.GetWindowClass(child);
+            if (c.StartsWith("Chrome_WidgetWin", StringComparison.OrdinalIgnoreCase) ||
+                c.Contains("Chrome_RenderWidgetHostHWND", StringComparison.OrdinalIgnoreCase) ||
+                c.Contains("WebView", StringComparison.OrdinalIgnoreCase))
+            {
+                hasChromeChild = true;
+                return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+        return hasChromeChild;
+    }
+
     public static void SendWindowToBackground(IntPtr hWnd, IntPtr restoreForeground)
     {
-        if (hWnd != IntPtr.Zero && NativeMethods.IsWindow(hWnd))
+        if (hWnd == IntPtr.Zero || !NativeMethods.IsWindow(hWnd)) return;
+
+        // First try zero-flash instant Z-order + thread-attached foreground restore (NO minimize animation!)
+        if (restoreForeground != IntPtr.Zero && restoreForeground != hWnd && NativeMethods.IsWindow(restoreForeground))
         {
-            // SW_MINIMIZE deactivates the newly popped window and returns foreground focus
-            // to the user's active window; SW_SHOWNOACTIVATE + HWND_BOTTOM then keeps the
-            // target renderable behind other windows for PrintWindow & UIA.
+            uint curTid = NativeMethods.GetCurrentThreadId();
+            uint thiefTid = NativeMethods.GetWindowThreadProcessId(hWnd, out _);
+            uint rightTid = NativeMethods.GetWindowThreadProcessId(restoreForeground, out uint rightPid);
+
+            NativeMethods.AllowSetForegroundWindow((int)rightPid);
+            bool attachedThief = false;
+            bool attachedRight = false;
+            try
+            {
+                if (thiefTid != 0 && thiefTid != curTid)
+                    attachedThief = NativeMethods.AttachThreadInput(curTid, thiefTid, true);
+                if (rightTid != 0 && rightTid != curTid)
+                    attachedRight = NativeMethods.AttachThreadInput(curTid, rightTid, true);
+
+                NativeMethods.SetWindowPos(
+                    hWnd,
+                    NativeMethods.HWND_BOTTOM,
+                    0, 0, 0, 0,
+                    NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+                NativeMethods.BringWindowToTop(restoreForeground);
+                NativeMethods.SetForegroundWindow(restoreForeground);
+            }
+            finally
+            {
+                if (attachedRight) NativeMethods.AttachThreadInput(curTid, rightTid, false);
+                if (attachedThief) NativeMethods.AttachThreadInput(curTid, thiefTid, false);
+            }
+
+            if (NativeMethods.GetForegroundWindow() == restoreForeground)
+            {
+                return;
+            }
+        }
+
+        // Fallback if Windows still holds focus on the new window: disable DWM transition animation
+        // while demoting via SW_MINIMIZE -> SW_SHOWNOACTIVATE so there is no flashing animation.
+        int disable = 1;
+        int enable = 0;
+        NativeMethods.DwmSetWindowAttribute(hWnd, NativeMethods.DWMWA_TRANSITIONS_FORCEDISABLED, ref disable, sizeof(int));
+        try
+        {
             NativeMethods.ShowWindow(hWnd, NativeMethods.SW_MINIMIZE);
-            Thread.Sleep(50);
+            Thread.Sleep(30);
             NativeMethods.ShowWindow(hWnd, NativeMethods.SW_SHOWNOACTIVATE);
             NativeMethods.SetWindowPos(
                 hWnd,
@@ -458,6 +521,11 @@ internal static class WindowDiscovery
                 0, 0, 0, 0,
                 NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
         }
+        finally
+        {
+            NativeMethods.DwmSetWindowAttribute(hWnd, NativeMethods.DWMWA_TRANSITIONS_FORCEDISABLED, ref enable, sizeof(int));
+        }
+
         if (restoreForeground != IntPtr.Zero && restoreForeground != hWnd && NativeMethods.IsWindow(restoreForeground) &&
             NativeMethods.GetForegroundWindow() != restoreForeground)
         {
